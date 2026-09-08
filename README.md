@@ -31,11 +31,11 @@ lark confirm <token>
 
 token 仅限发起人使用，默认 10 分钟过期。
 
-无法识别为精确 CLI 域的请求会交给 Codex。当前配置使用 `gpt-5.6-sol`、`low` 推理和 `danger-full-access` sandbox；Codex 通过 `lark-cli` 完成任务。精确 CLI 指令继续走快速路径，不消耗模型调用。
+无法识别为精确 CLI 域的请求会交给 Codex。当前配置使用 `gpt-5.6-sol`、`low` 推理和 `danger-full-access` sandbox，并显式启用网络访问与实时 Web 搜索。Codex 可执行通用 shell/文件任务，并通过 `lark-cli` 完成飞书操作。精确 CLI 指令继续走快速路径，不消耗模型调用。
 
 每个飞书 `chat_id` 对应一个持久化 Codex thread。映射保存在 SQLite 的 `codex_sessions` 表中；API 重启后通过 `thread/resume` 恢复，后续消息通过 `turn/start` 继续同一上下文。发送 `新会话` 可解除当前 chat 的映射，下一条自然语言消息会创建新 thread。
 
-Gateway 接受任务后会立即给原消息添加 `OnIt`（正在做）reaction；最终回复发送后自动移除该 reaction。reaction 操作失败不会中断任务。
+Gateway 接受任务后会立即并发添加 `OnIt`（正在做）和 `Coffee` reaction。自然语言任务会再回复一张临时状态卡片，持续展示 Codex 的工具名称、脱敏参数、执行结果和耗时；完成后同一张卡片会被替换为最终答案并添加 `DONE` reaction，不触发普通文本的“消息已编辑”提示，也不在聊天中遗留过程消息。最终回复完成后自动移除原消息上的工作 reaction。reaction 或状态更新失败不会中断任务，最终答案会降级为普通回复。
 
 ## 本机运行
 

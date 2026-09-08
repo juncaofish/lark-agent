@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Callable
 
 from app.config import Settings
 from app.database import Repository
@@ -44,7 +45,12 @@ class CodexAgent:
             self._loaded_threads.discard(thread_id)
         return thread_id is not None
 
-    async def run(self, chat_id: str, request: str) -> AgentResult:
+    async def run(
+        self,
+        chat_id: str,
+        request: str,
+        on_progress: Callable[[str], None] | None = None,
+    ) -> AgentResult:
         queued_at = time.monotonic()
         async with self._semaphore:
             queue_ms = round((time.monotonic() - queued_at) * 1000)
@@ -65,6 +71,7 @@ class CodexAgent:
                         "outputSchema": self._output_schema,
                     },
                     timeout=self.settings.codex_timeout_seconds,
+                    on_progress=on_progress,
                 )
             except TimeoutError:
                 return self._failed(
@@ -107,7 +114,7 @@ class CodexAgent:
                         "cwd": str(self.settings.codex_agent_dir.resolve()),
                         "approvalPolicy": "never",
                         "sandbox": self.settings.codex_sandbox,
-                        "config": {"model_reasoning_effort": self.settings.codex_reasoning_effort},
+                        "config": self._thread_config(),
                         "developerInstructions": self._developer_instructions,
                         "excludeTurns": True,
                     },
@@ -132,7 +139,7 @@ class CodexAgent:
                     "approvalPolicy": "never",
                     "sandbox": self.settings.codex_sandbox,
                     "ephemeral": False,
-                    "config": {"model_reasoning_effort": self.settings.codex_reasoning_effort},
+                    "config": self._thread_config(),
                     "developerInstructions": self._developer_instructions,
                 },
                 timeout=60,
@@ -145,6 +152,13 @@ class CodexAgent:
             self._loaded_threads.add(thread_id)
             logger.info("codex_thread_created chat_id=%s thread_id=%s", chat_id, thread_id)
         return thread_id
+
+    def _thread_config(self) -> dict[str, str]:
+        return {
+            "model_reasoning_effort": self.settings.codex_reasoning_effort,
+            "network_access": self.settings.codex_network_access,
+            "web_search": self.settings.codex_web_search,
+        }
 
     def _parse_result(self, raw: str, thread_id: str, duration_ms: int) -> AgentResult:
         try:

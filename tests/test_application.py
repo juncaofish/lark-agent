@@ -7,6 +7,7 @@ from app.config import Settings
 from app.database import Repository
 from app.models import AgentResult, CommandResult, MessageEvent
 from app.services.application import GatewayService
+from app.services.status_card import build_progress_card, build_result_card
 
 
 class FakeRunner:
@@ -20,17 +21,30 @@ class FakeRunner:
 
 
 class FakeFeishu:
-    def __init__(self):
+    def __init__(self, fail_edit: bool = False):
         self.replies: list[tuple[str, str]] = []
         self.reactions_added: list[tuple[str, str]] = []
         self.reactions_removed: list[tuple[str, str]] = []
+        self.card_replies: list[tuple[str, dict[str, object]]] = []
+        self.card_updates: list[tuple[str, dict[str, object]]] = []
+        self.fail_edit = fail_edit
 
-    async def reply_text(self, message_id: str, text: str) -> None:
+    async def reply_text(self, message_id: str, text: str) -> str:
         self.replies.append((message_id, text))
+        return f"reply_{len(self.replies)}"
+
+    async def reply_card(self, message_id: str, card: dict[str, object]) -> str:
+        self.card_replies.append((message_id, card))
+        return f"card_{len(self.card_replies)}"
+
+    async def update_card(self, message_id: str, card: dict[str, object]) -> None:
+        if self.fail_edit:
+            raise RuntimeError("edit failed")
+        self.card_updates.append((message_id, card))
 
     async def add_reaction(self, message_id: str, emoji_type: str) -> str:
         self.reactions_added.append((message_id, emoji_type))
-        return "reaction_1"
+        return f"reaction_{len(self.reactions_added)}"
 
     async def remove_reaction(self, message_id: str, reaction_id: str) -> None:
         self.reactions_removed.append((message_id, reaction_id))
@@ -41,9 +55,12 @@ class FakeCodex:
         self.result = result or AgentResult("completed", "已完成")
         self.calls: list[str] = []
 
-    async def run(self, chat_id: str, query: str) -> AgentResult:
+    async def run(self, chat_id: str, query: str, on_progress=None) -> AgentResult:
         del chat_id
         self.calls.append(query)
+        if on_progress:
+            on_progress("调用工具：calendar / list_events")
+            on_progress("工具结果：calendar / list_events · 成功，20ms")
         return self.result
 
     async def reset(self, chat_id: str) -> bool:
@@ -132,9 +149,29 @@ async def test_natural_language_uses_codex(tmp_path: Path) -> None:
     await service.handle_message(event("帮我看看今天有哪些日程"))
 
     assert codex.calls == ["帮我看看今天有哪些日程"]
-    assert feishu.replies == [("om_1", "今天有两个日程")]
-    assert feishu.reactions_added == [("om_1", "OnIt")]
-    assert feishu.reactions_removed == [("om_1", "reaction_1")]
+    assert feishu.replies == []
+    assert feishu.card_replies == [("om_1", build_progress_card([]))]
+    assert feishu.card_updates == [
+        (
+            "card_1",
+            build_progress_card(
+                [
+                    "调用工具：calendar / list_events",
+                    "工具结果：calendar / list_events · 成功，20ms",
+                ]
+            ),
+        ),
+        ("card_1", build_result_card("今天有两个日程")),
+    ]
+    assert feishu.reactions_added == [
+        ("om_1", "OnIt"),
+        ("om_1", "Coffee"),
+        ("card_1", "DONE"),
+    ]
+    assert feishu.reactions_removed == [
+        ("om_1", "reaction_1"),
+        ("om_1", "reaction_2"),
+    ]
 
 
 async def test_unmentioned_group_message_is_ignored_without_prefix(tmp_path: Path) -> None:
@@ -151,3 +188,27 @@ async def test_unmentioned_group_message_is_ignored_without_prefix(tmp_path: Pat
 
     assert codex.calls == []
     assert feishu.replies == []
+
+
+async def test_agent_falls_back_to_final_reply_when_status_edit_fails(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    runner = FakeRunner(CommandResult((), 0, "", "", 1))
+    feishu = FakeFeishu(fail_edit=True)
+    codex = FakeCodex(AgentResult("completed", "最终答案", duration_ms=20))
+    service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
+
+    await service.handle_message(event("帮我处理任务"))
+
+    assert feishu.card_replies == [("om_1", build_progress_card([]))]
+    assert feishu.replies == [("om_1", "最终答案")]
+    assert feishu.reactions_added == [
+        ("om_1", "OnIt"),
+        ("om_1", "Coffee"),
+        ("reply_1", "DONE"),
+    ]
+    assert feishu.reactions_removed == [
+        ("om_1", "reaction_1"),
+        ("om_1", "reaction_2"),
+    ]

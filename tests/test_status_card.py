@@ -1,0 +1,44 @@
+from app.services.status_card import build_progress_card, build_result_card
+
+
+def test_progress_card_uses_card_2_and_limits_steps() -> None:
+    card = build_progress_card([f"步骤 {index}" for index in range(8)])
+
+    assert card["schema"] == "2.0"
+    assert card["header"]["template"] == "blue"  # type: ignore[index]
+    details = card["body"]["elements"][1]["content"]  # type: ignore[index]
+    assert "步骤 0" not in details
+    assert "步骤 2" in details
+    assert "步骤 7" in details
+
+
+def test_empty_progress_card_uses_fast_status_copy() -> None:
+    card = build_progress_card([])
+
+    focus = card["body"]["elements"][0]["columns"][0]["elements"][0]["content"]  # type: ignore[index]
+    details = card["body"]["elements"][1]["content"]  # type: ignore[index]
+    assert "光速施工中..." in focus
+    assert details == "任务已接收，正在准备执行步骤"
+    assert "光速施工中..." not in details
+
+
+def test_result_card_escapes_card_markup() -> None:
+    card = build_result_card('完成 <at id="all"></at>')
+
+    assert card["header"]["template"] == "green"  # type: ignore[index]
+    details = card["body"]["elements"][1]["content"]  # type: ignore[index]
+    assert details == '完成 &lt;at id="all"&gt;&lt;/at&gt;'
+
+
+def test_result_card_preserves_titled_document_link() -> None:
+    card = build_result_card("已创建：[项目方案](https://example.feishu.cn/docx/abc123)")
+
+    details = card["body"]["elements"][1]["content"]  # type: ignore[index]
+    assert details == "已创建：[项目方案](https://example.feishu.cn/docx/abc123)"
+
+
+def test_result_card_labels_bare_feishu_document_link() -> None:
+    card = build_result_card("https://example.feishu.cn/wiki/abc123")
+
+    details = card["body"]["elements"][1]["content"]  # type: ignore[index]
+    assert details == "[飞书文档](https://example.feishu.cn/wiki/abc123)"

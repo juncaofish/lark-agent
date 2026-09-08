@@ -9,6 +9,7 @@ from app.services.codex_agent import CodexAgent
 from app.services.command_policy import PolicyError, parse_input, validate_argv
 from app.services.command_runner import CommandRunner
 from app.services.feishu_client import FeishuClient
+from app.services.status_card import build_progress_card, build_result_card
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,14 @@ class GatewayService:
             return
         if parsed is None or not self.repository.claim_message(event.message_id, event.sender_id):
             return
-        reaction_id = await self._add_working_reaction(event.message_id)
+        reaction_types = tuple(
+            dict.fromkeys(
+                (self.settings.working_reaction, self.settings.secondary_working_reaction)
+            )
+        )
+        reaction_ids = await asyncio.gather(
+            *(self._add_working_reaction(event.message_id, value) for value in reaction_types)
+        )
         try:
             if parsed.kind == "help":
                 await self.feishu.reply_text(event.message_id, HELP_TEXT)
@@ -97,8 +105,14 @@ class GatewayService:
                 return
             await self._execute_and_reply(event, parsed.argv, allow_approval=True)
         finally:
-            if reaction_id and self.settings.remove_working_reaction_on_finish:
-                await self._remove_working_reaction(event.message_id, reaction_id)
+            if self.settings.remove_working_reaction_on_finish:
+                await asyncio.gather(
+                    *(
+                        self._remove_working_reaction(event.message_id, reaction_id)
+                        for reaction_id in reaction_ids
+                        if reaction_id
+                    )
+                )
 
     def _requires_prefix(self, event: MessageEvent) -> bool:
         if event.chat_type == "p2p" and self.settings.prefix_optional_in_p2p:
@@ -109,18 +123,23 @@ class GatewayService:
             and self.settings.prefix_optional_after_group_mention
         )
 
-    async def _add_working_reaction(self, message_id: str) -> str | None:
+    async def _add_working_reaction(self, message_id: str, reaction_type: str) -> str | None:
         started = asyncio.get_running_loop().time()
         try:
-            reaction_id = await self.feishu.add_reaction(message_id, self.settings.working_reaction)
+            reaction_id = await self.feishu.add_reaction(message_id, reaction_type)
             logger.info(
-                "working_reaction_added message_id=%s duration_ms=%s",
+                "working_reaction_added message_id=%s reaction_type=%s duration_ms=%s",
                 message_id,
+                reaction_type,
                 round((asyncio.get_running_loop().time() - started) * 1000),
             )
             return reaction_id
         except Exception:
-            logger.exception("failed to add working reaction message_id=%s", message_id)
+            logger.exception(
+                "failed to add working reaction message_id=%s reaction_type=%s",
+                message_id,
+                reaction_type,
+            )
             return None
 
     async def _remove_working_reaction(self, message_id: str, reaction_id: str) -> None:
@@ -130,7 +149,23 @@ class GatewayService:
             logger.exception("failed to remove working reaction message_id=%s", message_id)
 
     async def _run_agent_and_reply(self, event: MessageEvent, query: str) -> None:
-        result = await self.codex.run(event.chat_id, query)
+        status_message_id = await self._start_status(event.message_id)
+        progress_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        progress_task = (
+            asyncio.create_task(self._stream_status(status_message_id, progress_queue))
+            if status_message_id
+            else None
+        )
+
+        def update_status(text: str) -> None:
+            progress_queue.put_nowait(text)
+
+        try:
+            result = await self.codex.run(event.chat_id, query, on_progress=update_status)
+        finally:
+            if progress_task:
+                progress_queue.put_nowait(None)
+                await progress_task
         await asyncio.to_thread(
             self.repository.record_execution,
             event.message_id,
@@ -144,8 +179,10 @@ class GatewayService:
                 validate_argv(result.confirmation_argv, self.settings.allowed_domains)
             except PolicyError:
                 logger.exception("Codex returned an unsafe confirmation argv")
-                await self.feishu.reply_text(
-                    event.message_id, "Codex 返回了不安全的确认请求，已拒绝。"
+                await self._finish_status(
+                    event.message_id,
+                    status_message_id,
+                    "Codex 返回了不安全的确认请求，已拒绝。",
                 )
                 return
             token = await asyncio.to_thread(
@@ -156,14 +193,70 @@ class GatewayService:
                 result.message,
                 self.settings.approval_ttl_seconds,
             )
-            await self.feishu.reply_text(
+            await self._finish_status(
                 event.message_id,
+                status_message_id,
                 f"{result.message}\n尚未执行。\n"
                 f"确认：lark confirm {token}\n"
                 f"有效期：{self.settings.approval_ttl_seconds // 60} 分钟",
             )
             return
-        await self.feishu.reply_text(event.message_id, self._truncate(result.message))
+        await self._finish_status(
+            event.message_id, status_message_id, self._truncate(result.message)
+        )
+
+    async def _stream_status(
+        self, status_message_id: str, queue: asyncio.Queue[str | None]
+    ) -> None:
+        steps: list[str] = []
+        last_text = "光速施工中..."
+        finished = False
+        while not finished:
+            pending = [await queue.get()]
+            while not queue.empty():
+                pending.append(queue.get_nowait())
+            for step in pending:
+                if step is None:
+                    finished = True
+                elif step not in steps:
+                    steps.append(step)
+            if not steps:
+                continue
+            text = "Codex 正在处理\n" + "\n".join(
+                f"{index}. {value}" for index, value in enumerate(steps[-6:], 1)
+            )
+            if text == last_text:
+                continue
+            try:
+                await self.feishu.update_card(status_message_id, build_progress_card(steps))
+                last_text = text
+            except Exception:
+                logger.exception("failed to update status message_id=%s", status_message_id)
+                return
+
+    async def _start_status(self, reply_to_message_id: str) -> str | None:
+        try:
+            return await self.feishu.reply_card(reply_to_message_id, build_progress_card([]))
+        except Exception:
+            logger.exception("failed to create status reply message_id=%s", reply_to_message_id)
+            return None
+
+    async def _finish_status(
+        self, reply_to_message_id: str, status_message_id: str | None, text: str
+    ) -> None:
+        final_message_id = status_message_id
+        if status_message_id:
+            try:
+                await self.feishu.update_card(status_message_id, build_result_card(text))
+            except Exception:
+                logger.exception("failed to finalize status message_id=%s", status_message_id)
+                final_message_id = None
+        if not final_message_id:
+            final_message_id = await self.feishu.reply_text(reply_to_message_id, text)
+        try:
+            await self.feishu.add_reaction(final_message_id, "DONE")
+        except Exception:
+            logger.exception("failed to add completion reaction message_id=%s", final_message_id)
 
     async def _execute_and_reply(
         self, event: MessageEvent, argv: tuple[str, ...], allow_approval: bool

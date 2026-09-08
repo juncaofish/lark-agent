@@ -1,0 +1,97 @@
+import html
+import re
+
+_BARE_FEISHU_DOCUMENT_URL = re.compile(
+    r"(?<!\()https://(?:[a-zA-Z0-9-]+\.)?"
+    r"(?:feishu\.cn|larksuite\.com|doubao\.com)/"
+    r"(?:docx|docs|wiki)/[^\s<>\])]+"
+)
+
+
+def build_progress_card(steps: list[str]) -> dict[str, object]:
+    details = "\n\n".join(f"**{index}.** {step}" for index, step in enumerate(steps[-6:], 1))
+    return _card(
+        title="Codex 正在处理",
+        tag="进行中",
+        template="blue",
+        background="blue-50",
+        foreground="blue",
+        focus="光速施工中...",
+        details=details or "任务已接收，正在准备执行步骤",
+    )
+
+
+def build_result_card(text: str) -> dict[str, object]:
+    return _card(
+        title="Codex 回复",
+        tag="已完成",
+        template="green",
+        background="green-50",
+        foreground="green",
+        focus="处理完成",
+        details=_safe_markdown(text),
+    )
+
+
+def _card(
+    *,
+    title: str,
+    tag: str,
+    template: str,
+    background: str,
+    foreground: str,
+    focus: str,
+    details: str,
+) -> dict[str, object]:
+    return {
+        "schema": "2.0",
+        "config": {
+            "update_multi": True,
+            "width_mode": "default",
+            "summary": {"content": title},
+        },
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": template,
+            "icon": {"tag": "standard_icon", "token": "ai-common_colorful"},
+            "text_tag_list": [
+                {
+                    "tag": "text_tag",
+                    "text": {"tag": "plain_text", "content": tag},
+                    "color": template,
+                }
+            ],
+        },
+        "body": {
+            "direction": "vertical",
+            "padding": "12px 12px 20px 12px",
+            "vertical_spacing": "12px",
+            "elements": [
+                {
+                    "tag": "column_set",
+                    "flex_mode": "none",
+                    "background_style": background,
+                    "columns": [
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "padding": "12px",
+                            "elements": [
+                                {
+                                    "tag": "markdown",
+                                    "content": f"**<font color='{foreground}'>{focus}</font>**",
+                                }
+                            ],
+                        }
+                    ],
+                },
+                {"tag": "markdown", "content": details},
+            ],
+        },
+    }
+
+
+def _safe_markdown(text: str) -> str:
+    escaped = html.escape(text, quote=False)
+    return _BARE_FEISHU_DOCUMENT_URL.sub(r"[飞书文档](\g<0>)", escaped)

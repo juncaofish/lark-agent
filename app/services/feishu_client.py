@@ -8,7 +8,7 @@ class FeishuClient:
     def __init__(self, runner: CommandRunner):
         self.runner = runner
 
-    async def reply_text(self, message_id: str, text: str) -> None:
+    async def reply_text(self, message_id: str, text: str) -> str:
         key = sha256(f"{message_id}:{text}".encode()).hexdigest()[:32]
         result = await self.runner.run(
             (
@@ -24,15 +24,54 @@ class FeishuClient:
                 key,
             )
         )
-        if result.exit_code != 0:
-            raise RuntimeError(_error_message(result.stderr))
-        if result.stdout:
-            try:
-                payload = json.loads(result.stdout)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError("lark-cli reply returned invalid JSON") from exc
-            if payload.get("ok") is False:
-                raise RuntimeError(_error_message(result.stdout))
+        payload = _success_payload(result.exit_code, result.stdout, result.stderr)
+        reply_id = _find_message_id(payload)
+        if not reply_id:
+            raise RuntimeError("lark-cli reply response is missing message_id")
+        return reply_id
+
+    async def reply_card(self, message_id: str, card: dict[str, object]) -> str:
+        content = json.dumps(card, ensure_ascii=False, separators=(",", ":"))
+        key = sha256(f"{message_id}:{content}".encode()).hexdigest()[:32]
+        result = await self.runner.run(
+            (
+                "im",
+                "+messages-reply",
+                "--message-id",
+                message_id,
+                "--msg-type",
+                "interactive",
+                "--content",
+                content,
+                "--as",
+                "bot",
+                "--idempotency-key",
+                key,
+            )
+        )
+        payload = _success_payload(result.exit_code, result.stdout, result.stderr)
+        reply_id = _find_message_id(payload)
+        if not reply_id:
+            raise RuntimeError("lark-cli card reply response is missing message_id")
+        return reply_id
+
+    async def update_card(self, message_id: str, card: dict[str, object]) -> None:
+        content = json.dumps(card, ensure_ascii=False, separators=(",", ":"))
+        data = json.dumps({"content": content}, ensure_ascii=False, separators=(",", ":"))
+        result = await self.runner.run(
+            (
+                "im",
+                "messages",
+                "patch",
+                "--message-id",
+                message_id,
+                "--data",
+                data,
+                "--as",
+                "bot",
+            )
+        )
+        _success_payload(result.exit_code, result.stdout, result.stderr)
 
     async def add_reaction(self, message_id: str, emoji_type: str) -> str:
         result = await self.runner.run(
@@ -93,3 +132,15 @@ def _success_payload(exit_code: int, stdout: str, stderr: str) -> dict[str, obje
     if not isinstance(data, dict):
         raise RuntimeError("lark-cli returned invalid data")
     return data
+
+
+def _find_message_id(payload: dict[str, object]) -> str | None:
+    direct = payload.get("message_id")
+    if isinstance(direct, str) and direct:
+        return direct
+    message = payload.get("message")
+    if isinstance(message, dict):
+        nested = message.get("message_id")
+        if isinstance(nested, str) and nested:
+            return nested
+    return None

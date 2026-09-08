@@ -1,11 +1,20 @@
 import asyncio
 import json
 import logging
+import re
+import shlex
 from collections import deque
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+ProgressCallback = Callable[[str], None]
+SENSITIVE_NAME = re.compile(
+    r"(?:authorization|cookie|password|passwd|secret|token|api[_-]?key)", re.IGNORECASE
+)
 
 
 class AppServerError(RuntimeError):
@@ -32,6 +41,8 @@ class CodexAppServer:
         self._turn_waiters: dict[str, asyncio.Future[TurnOutcome]] = {}
         self._completed_turns: dict[str, TurnOutcome] = {}
         self._agent_messages: dict[str, list[str]] = {}
+        self._progress_callbacks: dict[str, ProgressCallback] = {}
+        self._thread_progress_callbacks: dict[str, ProgressCallback] = {}
         self._write_lock = asyncio.Lock()
         self._lifecycle_lock = asyncio.Lock()
         self._stderr_lines: deque[str] = deque(maxlen=20)
@@ -108,22 +119,37 @@ class CodexAppServer:
     async def notify(self, method: str, params: dict[str, object]) -> None:
         await self._write({"method": method, "params": params})
 
-    async def start_turn(self, params: dict[str, object], timeout: int) -> TurnOutcome:
-        response = await self.request("turn/start", params, timeout=30)
-        turn = response.get("turn")
-        if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
-            raise AppServerError("turn/start returned no turn id")
-        turn_id = turn["id"]
-        completed = self._completed_turns.pop(turn_id, None)
-        if completed:
-            return completed
-        future = asyncio.get_running_loop().create_future()
-        self._turn_waiters[turn_id] = future
+    async def start_turn(
+        self,
+        params: dict[str, object],
+        timeout: int,
+        on_progress: ProgressCallback | None = None,
+    ) -> TurnOutcome:
+        thread_id = params.get("threadId")
+        if on_progress and isinstance(thread_id, str):
+            self._thread_progress_callbacks[thread_id] = on_progress
+        turn_id: str | None = None
         try:
+            response = await self.request("turn/start", params, timeout=30)
+            turn = response.get("turn")
+            if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
+                raise AppServerError("turn/start returned no turn id")
+            turn_id = turn["id"]
+            if on_progress:
+                self._progress_callbacks[turn_id] = on_progress
+            completed = self._completed_turns.pop(turn_id, None)
+            if completed:
+                return completed
+            future = asyncio.get_running_loop().create_future()
+            self._turn_waiters[turn_id] = future
             return await asyncio.wait_for(future, timeout=timeout)
         finally:
-            self._turn_waiters.pop(turn_id, None)
-            self._agent_messages.pop(turn_id, None)
+            if turn_id:
+                self._turn_waiters.pop(turn_id, None)
+                self._agent_messages.pop(turn_id, None)
+                self._progress_callbacks.pop(turn_id, None)
+            if on_progress and isinstance(thread_id, str):
+                self._thread_progress_callbacks.pop(thread_id, None)
 
     async def _write(self, payload: dict[str, object]) -> None:
         process = self._process
@@ -190,9 +216,20 @@ class CodexAppServer:
         params = payload.get("params")
         if not isinstance(params, dict):
             return
+        turn_id = params.get("turnId")
+        if isinstance(turn_id, str):
+            progress = _progress_text(str(method), params)
+            thread_id = params.get("threadId")
+            callback = self._progress_callbacks.get(turn_id)
+            if not callback and isinstance(thread_id, str):
+                callback = self._thread_progress_callbacks.get(thread_id)
+            if progress and callback:
+                try:
+                    callback(progress)
+                except Exception:
+                    logger.exception("codex_progress_callback_failed turn_id=%s", turn_id)
         if method == "item/completed":
             item = params.get("item")
-            turn_id = params.get("turnId")
             if (
                 isinstance(item, dict)
                 and item.get("type") == "agentMessage"
@@ -231,3 +268,142 @@ class CodexAppServer:
             line = raw_line.decode(errors="replace").rstrip()
             self._stderr_lines.append(line)
             logger.info("codex_app_server: %s", line)
+
+
+def _progress_text(method: str, params: dict[str, object]) -> str | None:
+    item = params.get("item")
+    if not isinstance(item, dict):
+        return None
+    item_type = str(item.get("type", ""))
+    if method == "item/started":
+        if item_type == "commandExecution":
+            return _command_progress(item)
+        if item_type == "mcpToolCall":
+            return _tool_progress(item, "MCP 工具")
+        if item_type == "dynamicToolCall":
+            return _tool_progress(item, "动态工具")
+        if item_type == "webSearch":
+            query = _shorten(str(item.get("query") or ""))
+            return f"调用工具：网页搜索\n参数：{query}" if query else "调用工具：网页搜索"
+        if item_type == "fileChange":
+            return "正在更新文件"
+    if method == "item/completed":
+        if item_type == "commandExecution":
+            exit_code = item.get("exitCode")
+            status = "成功" if exit_code == 0 else f"失败（退出码 {exit_code}）"
+            name, _ = _command_parts(item)
+            tool = f"命令 / {name}" if name else "命令"
+            return f"工具结果：{tool} · {status}{_duration(item)}"
+        if item_type in {"mcpToolCall", "dynamicToolCall"}:
+            status = item.get("status")
+            result = "成功" if status == "completed" else "失败"
+            fallback = "MCP 工具" if item_type == "mcpToolCall" else "动态工具"
+            return f"工具结果：{_tool_name(item) or fallback} · {result}{_duration(item)}"
+        if item_type == "webSearch":
+            return "资料检索完成，正在处理结果"
+        if item_type == "fileChange":
+            status = "成功" if item.get("status") == "completed" else "失败"
+            return f"文件更新：{status}"
+        if item_type == "agentMessage":
+            return "正在整理最终结果"
+    return None
+
+
+def _tool_name(item: dict[str, object]) -> str:
+    tool = _shorten(str(item.get("tool") or ""), 60)
+    server = str(item.get("server") or item.get("namespace") or "")
+    if server and tool:
+        return f"{_shorten(server, 40)} / {tool}"
+    return tool or _shorten(server, 40)
+
+
+def _tool_progress(item: dict[str, object], fallback: str) -> str:
+    name = _tool_name(item) or fallback
+    arguments = _format_arguments(item.get("arguments"))
+    return f"调用工具：{name}\n参数：{arguments}" if arguments else f"调用工具：{name}"
+
+
+def _command_progress(item: dict[str, object]) -> str:
+    name, arguments = _command_parts(item)
+    if not name:
+        return "调用工具：命令"
+    return (
+        f"调用工具：命令 / {name}\n参数：{arguments}" if arguments else f"调用工具：命令 / {name}"
+    )
+
+
+def _command_parts(item: dict[str, object]) -> tuple[str, str]:
+    command = item.get("command")
+    raw = (
+        " ".join(str(part) for part in command) if isinstance(command, list) else str(command or "")
+    )
+    try:
+        parts = shlex.split(raw)
+    except ValueError:
+        parts = raw.split()
+    if (
+        len(parts) >= 3
+        and Path(parts[0]).name in {"bash", "sh", "zsh"}
+        and parts[1] in {"-c", "-lc"}
+    ):
+        try:
+            parts = shlex.split(parts[2])
+        except ValueError:
+            parts = parts[2].split()
+    if not parts:
+        return "", ""
+    name = Path(parts[0]).name
+    return name, _redact_cli_arguments(parts[1:])
+
+
+def _format_arguments(value: object) -> str:
+    if value in (None, {}, [], ""):
+        return ""
+    if isinstance(value, str):
+        with suppress(json.JSONDecodeError):
+            value = json.loads(value)
+    redacted = _redact_value(value)
+    try:
+        text = json.dumps(redacted, ensure_ascii=False, separators=(",", ":"))
+    except TypeError:
+        text = str(redacted)
+    return _shorten(text, 240)
+
+
+def _redact_value(value: object, key: str = "") -> object:
+    if key and SENSITIVE_NAME.search(key):
+        return "[已隐藏]"
+    if isinstance(value, dict):
+        return {
+            str(item_key): _redact_value(item, str(item_key)) for item_key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    return value
+
+
+def _redact_cli_arguments(arguments: list[str]) -> str:
+    safe: list[str] = []
+    hide_next = False
+    for argument in arguments:
+        if hide_next:
+            safe.append("[已隐藏]")
+            hide_next = False
+            continue
+        name, separator, value = argument.partition("=")
+        if SENSITIVE_NAME.search(name):
+            safe.append(f"{name}=[已隐藏]" if separator else name)
+            hide_next = not separator
+            continue
+        safe.append(argument if not separator else f"{name}={value}")
+    return _shorten(" ".join(safe), 240)
+
+
+def _duration(item: dict[str, object]) -> str:
+    duration = item.get("durationMs")
+    return f"，{duration}ms" if isinstance(duration, int) else ""
+
+
+def _shorten(text: str, limit: int = 100) -> str:
+    compact = " ".join(text.split())
+    return compact if len(compact) <= limit else compact[: limit - 1] + "…"

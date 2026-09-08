@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     prefix_optional_in_p2p: bool = True
     prefix_optional_after_group_mention: bool = True
     working_reaction: str = "OnIt"
+    secondary_working_reaction: str = "Coffee"
     remove_working_reaction_on_finish: bool = True
     allowed_domains: frozenset[str] = frozenset(
         {
@@ -36,7 +37,9 @@ class Settings(BaseSettings):
     codex_model: str = "gpt-5.6-sol"
     codex_reasoning_effort: str = "low"
     codex_sandbox: str = "danger-full-access"
-    codex_timeout_seconds: int = Field(default=300, ge=30, le=1800)
+    codex_network_access: str = "enabled"
+    codex_web_search: str = "live"
+    codex_timeout_seconds: int = Field(default=3600, ge=30, le=3600)
     codex_max_concurrent: int = Field(default=1, ge=1, le=4)
     codex_agent_dir: Path = Path("agent")
     codex_disable_mcp_servers: bool = True
@@ -92,6 +95,20 @@ class Settings(BaseSettings):
     def validate_codex_sandbox(cls, value: str) -> str:
         if value not in {"read-only", "workspace-write", "danger-full-access"}:
             raise ValueError("invalid Codex sandbox")
+        return value
+
+    @field_validator("codex_network_access")
+    @classmethod
+    def validate_codex_network_access(cls, value: str) -> str:
+        if value not in {"restricted", "enabled"}:
+            raise ValueError("must be restricted or enabled")
+        return value
+
+    @field_validator("codex_web_search")
+    @classmethod
+    def validate_codex_web_search(cls, value: str) -> str:
+        if value not in {"disabled", "cached", "indexed", "live"}:
+            raise ValueError("invalid Codex web search mode")
         return value
 
     def get_admin_token(self) -> str:
