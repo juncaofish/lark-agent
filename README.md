@@ -1,0 +1,89 @@
+# Lark CLI Gateway
+
+本机 FastAPI + 飞书长连接 Gateway。它使用 `lark-cli event consume` 接收消息，经 FastAPI 投递给常驻 Codex app-server，由 Codex 调用本机已登录的 `lark-cli`，最后由机器人回复原消息。
+
+```text
+飞书消息 -> event worker -> FastAPI -> chat_id -> SQLite thread_id
+         -> Codex app-server -> turn/start -> Codex -> lark-cli -> 飞书回复
+```
+
+## 使用方式
+
+私聊机器人时可以直接发送自然语言；群聊中需要 @机器人。`lark` 前缀可选，并继续兼容：
+
+```text
+lark whoami
+lark calendar +agenda
+lark task +get-my-tasks
+lark status
+lark 帮我看看今天有哪些会议
+lark 创建一个明天下午三点的项目同步会
+帮我看看今天有哪些会议
+```
+
+只有 `GATEWAY_ALLOWED_SENDERS` 中的用户会被处理。命令不经过 shell；`auth`、`config`、`event`、`profile`、`update`、raw `api` 等管理入口被禁用。
+
+高风险命令首次调用不会执行。CLI 返回确认门禁后，Gateway 会生成一次性 token：
+
+```text
+lark confirm <token>
+```
+
+token 仅限发起人使用，默认 10 分钟过期。
+
+无法识别为精确 CLI 域的请求会交给 Codex。当前配置使用 `gpt-5.6-sol`、`low` 推理和 `danger-full-access` sandbox；Codex 通过 `lark-cli` 完成任务。精确 CLI 指令继续走快速路径，不消耗模型调用。
+
+每个飞书 `chat_id` 对应一个持久化 Codex thread。映射保存在 SQLite 的 `codex_sessions` 表中；API 重启后通过 `thread/resume` 恢复，后续消息通过 `turn/start` 继续同一上下文。发送 `新会话` 可解除当前 chat 的映射，下一条自然语言消息会创建新 thread。
+
+Gateway 接受任务后会立即给原消息添加 `OnIt`（正在做）reaction；最终回复发送后自动移除该 reaction。reaction 操作失败不会中断任务。
+
+## 本机运行
+
+首次为自己或同事搭建时，请按[本机飞书 Agent Gateway 搭建指南](docs/local-agent-setup.md)完成飞书应用、`lark-cli`、Codex 和 Gateway 配置。
+
+```bash
+cp .env.example .env
+# 编辑允许的飞书 open_id 和管理 token
+uv sync --all-groups
+make check
+make start
+make status
+curl http://127.0.0.1:20020/health
+```
+
+查看日志和停止：
+
+```bash
+make logs
+make stop
+```
+
+开发模式可运行 `make dev`。FastAPI 文档位于 `http://127.0.0.1:20020/docs`。
+
+## 飞书后台要求
+
+- 当前 `lark-cli` profile 的应用已开启机器人能力。
+- 事件订阅使用长连接，并订阅 `im.message.receive_v1`。
+- 应用至少具备 `im:message.p2p_msg:readonly` 和机器人发消息权限。
+- 权限或事件配置变更后，发布新的应用版本。
+
+## HTTP 接口
+
+- `GET /health`：API 进程存活。
+- `GET /readyz`：CLI、SQLite、worker 和 Codex app-server 就绪。
+- `GET /admin/stats`：需 `Authorization: Bearer <GATEWAY_ADMIN_TOKEN>`。
+- `POST /internal/events`：worker 使用的本机事件入口，需相同 Bearer token。
+
+业务命令只从飞书 worker 进入，HTTP API 不暴露远程命令执行接口。
+
+## 时序日志
+
+API 日志会记录：
+
+- `codex_thread_created` / `codex_thread_resumed`
+- `codex_turn_start`，包含排队耗时 `queue_ms`
+- `codex_turn_complete`，包含 thread、turn、状态和耗时
+- `working_reaction_added`
+- `message_processed`
+
+worker 日志会记录 `event_forwarded`。使用 `make logs` 可同时查看 API 与 worker 日志。

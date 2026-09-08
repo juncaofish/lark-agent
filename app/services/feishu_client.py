@@ -1,0 +1,95 @@
+import json
+from hashlib import sha256
+
+from app.services.command_runner import CommandRunner
+
+
+class FeishuClient:
+    def __init__(self, runner: CommandRunner):
+        self.runner = runner
+
+    async def reply_text(self, message_id: str, text: str) -> None:
+        key = sha256(f"{message_id}:{text}".encode()).hexdigest()[:32]
+        result = await self.runner.run(
+            (
+                "im",
+                "+messages-reply",
+                "--message-id",
+                message_id,
+                "--text",
+                text,
+                "--as",
+                "bot",
+                "--idempotency-key",
+                key,
+            )
+        )
+        if result.exit_code != 0:
+            raise RuntimeError(_error_message(result.stderr))
+        if result.stdout:
+            try:
+                payload = json.loads(result.stdout)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("lark-cli reply returned invalid JSON") from exc
+            if payload.get("ok") is False:
+                raise RuntimeError(_error_message(result.stdout))
+
+    async def add_reaction(self, message_id: str, emoji_type: str) -> str:
+        result = await self.runner.run(
+            (
+                "im",
+                "reactions",
+                "create",
+                "--message-id",
+                message_id,
+                "--data",
+                json.dumps({"reaction_type": {"emoji_type": emoji_type}}),
+                "--as",
+                "bot",
+            )
+        )
+        payload = _success_payload(result.exit_code, result.stdout, result.stderr)
+        reaction_id = payload.get("reaction_id")
+        if not isinstance(reaction_id, str) or not reaction_id:
+            raise RuntimeError("lark-cli reaction response is missing reaction_id")
+        return reaction_id
+
+    async def remove_reaction(self, message_id: str, reaction_id: str) -> None:
+        result = await self.runner.run(
+            (
+                "im",
+                "reactions",
+                "delete",
+                "--message-id",
+                message_id,
+                "--reaction-id",
+                reaction_id,
+                "--as",
+                "bot",
+            )
+        )
+        _success_payload(result.exit_code, result.stdout, result.stderr)
+
+
+def _error_message(raw: str) -> str:
+    try:
+        payload = json.loads(raw)
+        error = payload.get("error", {})
+        return str(error.get("message") or error.get("hint") or "lark-cli reply failed")
+    except json.JSONDecodeError:
+        return raw[-500:] or "lark-cli reply failed"
+
+
+def _success_payload(exit_code: int, stdout: str, stderr: str) -> dict[str, object]:
+    if exit_code != 0:
+        raise RuntimeError(_error_message(stderr))
+    try:
+        envelope = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("lark-cli returned invalid JSON") from exc
+    if envelope.get("ok") is False:
+        raise RuntimeError(_error_message(stdout))
+    data = envelope.get("data", envelope)
+    if not isinstance(data, dict):
+        raise RuntimeError("lark-cli returned invalid data")
+    return data

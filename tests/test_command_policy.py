@@ -1,0 +1,62 @@
+import pytest
+
+from app.services.command_policy import PolicyError, parse_input
+
+DOMAINS = frozenset({"calendar", "task", "drive"})
+
+
+def test_parses_command_without_shell_expansion() -> None:
+    parsed = parse_input('lark task +create --summary "hello world"', "lark", DOMAINS)
+    assert parsed is not None
+    assert parsed.argv == ("task", "+create", "--summary", "hello world")
+
+
+def test_strips_group_mention() -> None:
+    parsed = parse_input(
+        "@Gateway lark calendar +agenda",
+        "lark",
+        DOMAINS,
+        ({"name": "Gateway"},),
+    )
+    assert parsed is not None
+    assert parsed.argv == ("calendar", "+agenda")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "lark auth status",
+        "lark api GET /x",
+        "lark drive +delete --yes",
+        "lark calendar +agenda --as bot",
+        "lark task +list --profile=other",
+    ],
+)
+def test_rejects_unsafe_commands(command: str) -> None:
+    with pytest.raises(PolicyError):
+        parse_input(command, "lark", DOMAINS)
+
+
+def test_ignores_unprefixed_message() -> None:
+    assert parse_input("hello", "lark", DOMAINS) is None
+
+
+def test_routes_natural_language_to_agent() -> None:
+    parsed = parse_input("lark 帮我看看今天有哪些日程", "lark", DOMAINS)
+    assert parsed is not None
+    assert parsed.kind == "agent"
+    assert parsed.query == "帮我看看今天有哪些日程"
+
+
+def test_routes_unprefixed_natural_language_when_prefix_is_optional() -> None:
+    parsed = parse_input("帮我看看今天有哪些日程", "lark", DOMAINS, require_prefix=False)
+    assert parsed is not None
+    assert parsed.kind == "agent"
+    assert parsed.query == "帮我看看今天有哪些日程"
+
+
+def test_parses_unprefixed_confirmation_when_prefix_is_optional() -> None:
+    parsed = parse_input("confirm abc123", "lark", DOMAINS, require_prefix=False)
+    assert parsed is not None
+    assert parsed.kind == "confirm"
+    assert parsed.approval_token == "abc123"

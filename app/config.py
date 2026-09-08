@@ -1,0 +1,103 @@
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    allowed_senders: frozenset[str]
+    admin_token: SecretStr
+    command_prefix: str = "lark"
+    prefix_optional_in_p2p: bool = True
+    prefix_optional_after_group_mention: bool = True
+    working_reaction: str = "OnIt"
+    remove_working_reaction_on_finish: bool = True
+    allowed_domains: frozenset[str] = frozenset(
+        {
+            "approval",
+            "base",
+            "calendar",
+            "contact",
+            "docs",
+            "drive",
+            "im",
+            "mail",
+            "minutes",
+            "okr",
+            "sheets",
+            "task",
+            "vc",
+            "wiki",
+        }
+    )
+    lark_identity: str = "user"
+    lark_profile: str = ""
+    codex_model: str = "gpt-5.6-sol"
+    codex_reasoning_effort: str = "low"
+    codex_sandbox: str = "danger-full-access"
+    codex_timeout_seconds: int = Field(default=300, ge=30, le=1800)
+    codex_max_concurrent: int = Field(default=1, ge=1, le=4)
+    codex_agent_dir: Path = Path("agent")
+    codex_disable_mcp_servers: bool = True
+    internal_events_url: str = "http://127.0.0.1:20020/internal/events"
+    command_timeout_seconds: int = Field(default=120, ge=1, le=1800)
+    max_concurrent_commands: int = Field(default=2, ge=1, le=10)
+    max_reply_chars: int = Field(default=3500, ge=500, le=10000)
+    approval_ttl_seconds: int = Field(default=600, ge=60, le=3600)
+    database_path: Path = Path("data/gateway.db")
+    worker_heartbeat_file: Path = Path("run/worker-heartbeat")
+    worker_ready_file: Path = Path("run/worker-ready.json")
+    log_level: str = "INFO"
+    port: int = Field(default=20020, ge=1, le=65535)
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_prefix="GATEWAY_",
+        extra="ignore",
+        case_sensitive=False,
+        enable_decoding=False,
+    )
+
+    @field_validator("allowed_senders", "allowed_domains", mode="before")
+    @classmethod
+    def parse_csv_set(cls, value: object) -> object:
+        if isinstance(value, str):
+            return frozenset(item.strip() for item in value.split(",") if item.strip())
+        return value
+
+    @field_validator("allowed_senders")
+    @classmethod
+    def require_sender_allowlist(cls, value: frozenset[str]) -> frozenset[str]:
+        if not value:
+            raise ValueError("at least one allowed sender is required")
+        return value
+
+    @field_validator("lark_identity")
+    @classmethod
+    def validate_identity(cls, value: str) -> str:
+        if value not in {"user", "bot"}:
+            raise ValueError("must be user or bot")
+        return value
+
+    @field_validator("codex_reasoning_effort")
+    @classmethod
+    def validate_reasoning_effort(cls, value: str) -> str:
+        if value not in {"low", "medium", "high", "xhigh"}:
+            raise ValueError("must be low, medium, high, or xhigh")
+        return value
+
+    @field_validator("codex_sandbox")
+    @classmethod
+    def validate_codex_sandbox(cls, value: str) -> str:
+        if value not in {"read-only", "workspace-write", "danger-full-access"}:
+            raise ValueError("invalid Codex sandbox")
+        return value
+
+    def get_admin_token(self) -> str:
+        return self.admin_token.get_secret_value()
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()  # type: ignore[call-arg]

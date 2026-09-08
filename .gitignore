@@ -1,0 +1,33 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.python-version
+.venv/
+
+# Test, lint, and coverage output
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+
+# Build output
+build/
+dist/
+
+# Runtime state
+data/
+logs/
+run/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp

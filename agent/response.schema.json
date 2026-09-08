@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["completed", "confirmation_required", "refused", "failed"]
+    },
+    "message": {"type": "string"},
+    "confirmation_argv": {
+      "type": "array",
+      "items": {"type": "string"}
+    }
+  },
+  "required": ["status", "message", "confirmation_argv"]
+}
