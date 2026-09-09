@@ -10,7 +10,9 @@ _BARE_FEISHU_DOCUMENT_URL = re.compile(
 
 def build_progress_card(steps: list[str], elapsed_seconds: int = 0) -> dict[str, object]:
     details = "\n\n".join(f"**{index}.** {step}" for index, step in enumerate(steps[-6:], 1))
-    hours, remainder = divmod(max(0, elapsed_seconds), 3600)
+    elapsed_seconds = max(0, elapsed_seconds)
+    spinner = ("◐", "◓", "◑", "◒")[elapsed_seconds % 4]
+    hours, remainder = divmod(elapsed_seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
     return _card(
         title="Buddy 正在处理",
@@ -18,7 +20,7 @@ def build_progress_card(steps: list[str], elapsed_seconds: int = 0) -> dict[str,
         template="blue",
         background="blue-50",
         foreground="blue",
-        focus=f"光速施工中... 已用时 {hours:02d}:{minutes:02d}:{seconds:02d}",
+        focus=f"光速施工中... {spinner} 已用时 {hours:02d}:{minutes:02d}:{seconds:02d}",
         details=details or "任务已接收，正在准备执行步骤",
     )
 
@@ -30,7 +32,7 @@ def build_result_card(text: str) -> dict[str, object]:
         template="green",
         background="green-50",
         foreground="green",
-        focus="处理完成",
+        focus=None,
         details=_safe_markdown(text),
     )
 
@@ -42,9 +44,34 @@ def _card(
     template: str,
     background: str,
     foreground: str,
-    focus: str,
+    focus: str | None,
     details: str,
 ) -> dict[str, object]:
+    elements: list[dict[str, object]] = []
+    if focus is not None:
+        elements.append(
+            {
+                "tag": "column_set",
+                "flex_mode": "none",
+                "background_style": background,
+                "columns": [
+                    {
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 1,
+                        "padding": "12px",
+                        "elements": [
+                            {
+                                "tag": "markdown",
+                                "content": f"**<font color='{foreground}'>{focus}</font>**",
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+    elements.append({"tag": "markdown", "content": details})
+
     return {
         "schema": "2.0",
         "config": {
@@ -68,28 +95,7 @@ def _card(
             "direction": "vertical",
             "padding": "12px 12px 20px 12px",
             "vertical_spacing": "12px",
-            "elements": [
-                {
-                    "tag": "column_set",
-                    "flex_mode": "none",
-                    "background_style": background,
-                    "columns": [
-                        {
-                            "tag": "column",
-                            "width": "weighted",
-                            "weight": 1,
-                            "padding": "12px",
-                            "elements": [
-                                {
-                                    "tag": "markdown",
-                                    "content": f"**<font color='{foreground}'>{focus}</font>**",
-                                }
-                            ],
-                        }
-                    ],
-                },
-                {"tag": "markdown", "content": details},
-            ],
+            "elements": elements,
         },
     }
 

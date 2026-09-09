@@ -211,11 +211,13 @@ class GatewayService:
         steps: list[str] = []
         loop = asyncio.get_running_loop()
         started = loop.time()
+        next_refresh = started + 1
         last_render = (0, ())
         finished = False
         while not finished:
             try:
-                pending = [await asyncio.wait_for(queue.get(), timeout=1)]
+                timeout = max(0, next_refresh - loop.time())
+                pending = [await asyncio.wait_for(queue.get(), timeout=timeout)]
             except TimeoutError:
                 pending = []
             while not queue.empty():
@@ -225,7 +227,11 @@ class GatewayService:
                     finished = True
                 elif step not in steps:
                     steps.append(step)
-            elapsed_seconds = int(loop.time() - started)
+            now = loop.time()
+            if now >= next_refresh:
+                elapsed_intervals = int(now - next_refresh) + 1
+                next_refresh += elapsed_intervals
+            elapsed_seconds = int(now - started)
             render = (elapsed_seconds, tuple(steps[-6:]))
             if render == last_render:
                 continue
