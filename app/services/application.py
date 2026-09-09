@@ -209,10 +209,15 @@ class GatewayService:
         self, status_message_id: str, queue: asyncio.Queue[str | None]
     ) -> None:
         steps: list[str] = []
-        last_text = "光速施工中..."
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        last_render = (0, ())
         finished = False
         while not finished:
-            pending = [await queue.get()]
+            try:
+                pending = [await asyncio.wait_for(queue.get(), timeout=1)]
+            except TimeoutError:
+                pending = []
             while not queue.empty():
                 pending.append(queue.get_nowait())
             for step in pending:
@@ -220,16 +225,15 @@ class GatewayService:
                     finished = True
                 elif step not in steps:
                     steps.append(step)
-            if not steps:
-                continue
-            text = "Codex 正在处理\n" + "\n".join(
-                f"{index}. {value}" for index, value in enumerate(steps[-6:], 1)
-            )
-            if text == last_text:
+            elapsed_seconds = int(loop.time() - started)
+            render = (elapsed_seconds, tuple(steps[-6:]))
+            if render == last_render:
                 continue
             try:
-                await self.feishu.update_card(status_message_id, build_progress_card(steps))
-                last_text = text
+                await self.feishu.update_card(
+                    status_message_id, build_progress_card(steps, elapsed_seconds)
+                )
+                last_render = render
             except Exception:
                 logger.exception("failed to update status message_id=%s", status_message_id)
                 return

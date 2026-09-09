@@ -17,9 +17,16 @@ def test_empty_progress_card_uses_fast_status_copy() -> None:
 
     focus = card["body"]["elements"][0]["columns"][0]["elements"][0]["content"]  # type: ignore[index]
     details = card["body"]["elements"][1]["content"]  # type: ignore[index]
-    assert "光速施工中..." in focus
+    assert "光速施工中... 已用时 00:00:00" in focus
     assert details == "任务已接收，正在准备执行步骤"
     assert "光速施工中..." not in details
+
+
+def test_progress_card_formats_elapsed_time() -> None:
+    card = build_progress_card([], elapsed_seconds=3661)
+
+    focus = card["body"]["elements"][0]["columns"][0]["elements"][0]["content"]  # type: ignore[index]
+    assert "光速施工中... 已用时 01:01:01" in focus
 
 
 def test_result_card_escapes_card_markup() -> None:

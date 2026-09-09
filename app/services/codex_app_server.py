@@ -21,6 +21,20 @@ class AppServerError(RuntimeError):
     pass
 
 
+class TurnStartTimeout(TimeoutError):
+    def __init__(self, timeout_seconds: int):
+        self.timeout_seconds = timeout_seconds
+        super().__init__(f"turn/start timed out after {timeout_seconds}s")
+
+
+class TurnExecutionTimeout(TimeoutError):
+    def __init__(self, thread_id: str, turn_id: str, timeout_seconds: int):
+        self.thread_id = thread_id
+        self.turn_id = turn_id
+        self.timeout_seconds = timeout_seconds
+        super().__init__(f"turn {turn_id} timed out after {timeout_seconds}s")
+
+
 @dataclass(frozen=True)
 class TurnOutcome:
     thread_id: str
@@ -40,6 +54,7 @@ class CodexAppServer:
         self._pending: dict[int, asyncio.Future[dict[str, object]]] = {}
         self._turn_waiters: dict[str, asyncio.Future[TurnOutcome]] = {}
         self._completed_turns: dict[str, TurnOutcome] = {}
+        self._abandoned_turns: set[str] = set()
         self._agent_messages: dict[str, list[str]] = {}
         self._progress_callbacks: dict[str, ProgressCallback] = {}
         self._thread_progress_callbacks: dict[str, ProgressCallback] = {}
@@ -100,6 +115,8 @@ class CodexAppServer:
                         await task
             self._reader_task = None
             self._stderr_task = None
+            self._completed_turns.clear()
+            self._abandoned_turns.clear()
 
     async def request(
         self, method: str, params: dict[str, object], timeout: int = 30
@@ -130,7 +147,10 @@ class CodexAppServer:
             self._thread_progress_callbacks[thread_id] = on_progress
         turn_id: str | None = None
         try:
-            response = await self.request("turn/start", params, timeout=30)
+            try:
+                response = await self.request("turn/start", params, timeout=30)
+            except TimeoutError as exc:
+                raise TurnStartTimeout(30) from exc
             turn = response.get("turn")
             if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
                 raise AppServerError("turn/start returned no turn id")
@@ -142,7 +162,23 @@ class CodexAppServer:
                 return completed
             future = asyncio.get_running_loop().create_future()
             self._turn_waiters[turn_id] = future
-            return await asyncio.wait_for(future, timeout=timeout)
+            try:
+                return await asyncio.wait_for(future, timeout=timeout)
+            except TimeoutError as exc:
+                self._abandoned_turns.add(turn_id)
+                try:
+                    await self.request(
+                        "turn/interrupt",
+                        {"threadId": thread_id, "turnId": turn_id},
+                        timeout=5,
+                    )
+                except (AppServerError, TimeoutError):
+                    logger.exception(
+                        "codex_turn_interrupt_failed thread_id=%s turn_id=%s",
+                        thread_id,
+                        turn_id,
+                    )
+                raise TurnExecutionTimeout(thread_id, turn_id, timeout) from exc
         finally:
             if turn_id:
                 self._turn_waiters.pop(turn_id, None)
@@ -246,6 +282,10 @@ class CodexAppServer:
             return
         turn_id = turn.get("id")
         if not isinstance(turn_id, str):
+            return
+        if turn_id in self._abandoned_turns:
+            self._abandoned_turns.discard(turn_id)
+            self._agent_messages.pop(turn_id, None)
             return
         error = turn.get("error")
         error_text = str(error.get("message", "")) if isinstance(error, dict) else ""

@@ -7,7 +7,12 @@ from collections.abc import Callable
 from app.config import Settings
 from app.database import Repository
 from app.models import AgentResult
-from app.services.codex_app_server import AppServerError, CodexAppServer
+from app.services.codex_app_server import (
+    AppServerError,
+    CodexAppServer,
+    TurnExecutionTimeout,
+    TurnStartTimeout,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +28,7 @@ class CodexAgent:
         self.repository = repository
         self.app_server = app_server
         self._semaphore = asyncio.Semaphore(settings.codex_max_concurrent)
+        self._chat_locks: dict[str, asyncio.Lock] = {}
         self._loaded_threads: set[str] = set()
         agent_dir = settings.codex_agent_dir.resolve()
         self._output_schema = json.loads((agent_dir / "response.schema.json").read_text())
@@ -40,10 +46,11 @@ class CodexAgent:
         self._loaded_threads.clear()
 
     async def reset(self, chat_id: str) -> bool:
-        thread_id = await asyncio.to_thread(self.repository.delete_codex_thread, chat_id)
-        if thread_id:
-            self._loaded_threads.discard(thread_id)
-        return thread_id is not None
+        async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
+            thread_id = await asyncio.to_thread(self.repository.delete_codex_thread, chat_id)
+            if thread_id:
+                self._loaded_threads.discard(thread_id)
+            return thread_id is not None
 
     async def run(
         self,
@@ -52,9 +59,10 @@ class CodexAgent:
         on_progress: Callable[[str], None] | None = None,
     ) -> AgentResult:
         queued_at = time.monotonic()
-        async with self._semaphore:
+        async with self._chat_locks.setdefault(chat_id, asyncio.Lock()), self._semaphore:
             queue_ms = round((time.monotonic() - queued_at) * 1000)
             started = time.monotonic()
+            thread_id: str | None = None
             try:
                 thread_id = await self._get_or_create_thread(chat_id)
                 logger.info(
@@ -73,11 +81,21 @@ class CodexAgent:
                     timeout=self.settings.codex_timeout_seconds,
                     on_progress=on_progress,
                 )
-            except TimeoutError:
+            except TurnStartTimeout as exc:
+                await self._discard_thread(chat_id, thread_id)
                 return self._failed(
-                    f"Codex 执行超时（{self.settings.codex_timeout_seconds}s）", started, 124
+                    f"Codex 启动本轮请求超时（{exc.timeout_seconds}s）", started, 124
                 )
+            except TurnExecutionTimeout as exc:
+                await self._discard_thread(chat_id, thread_id)
+                return self._failed(
+                    f"Codex 执行超时（{exc.timeout_seconds}s）", started, 124
+                )
+            except TimeoutError:
+                await self._discard_thread(chat_id, thread_id)
+                return self._failed("Codex 会话初始化超时（60s）", started, 124)
             except AppServerError:
+                await self._discard_thread(chat_id, thread_id)
                 logger.exception("codex_app_server_request_failed chat_id=%s", chat_id)
                 return self._failed("Codex app-server 执行失败，请查看 API 日志。", started, 1)
 
@@ -101,6 +119,13 @@ class CodexAgent:
                 )
             return self._parse_result(outcome.final_text, thread_id, duration_ms)
 
+    async def _discard_thread(self, chat_id: str, thread_id: str | None) -> None:
+        discarded = await asyncio.to_thread(self.repository.delete_codex_thread, chat_id)
+        if thread_id:
+            self._loaded_threads.discard(thread_id)
+        if discarded:
+            self._loaded_threads.discard(discarded)
+
     async def _get_or_create_thread(self, chat_id: str) -> str:
         await self.app_server.start()
         thread_id = await asyncio.to_thread(self.repository.get_codex_thread, chat_id)
@@ -122,7 +147,7 @@ class CodexAgent:
                 )
                 self._loaded_threads.add(thread_id)
                 logger.info("codex_thread_resumed chat_id=%s thread_id=%s", chat_id, thread_id)
-            except AppServerError:
+            except (AppServerError, TimeoutError):
                 logger.exception(
                     "codex_thread_resume_failed chat_id=%s thread_id=%s; creating new thread",
                     chat_id,

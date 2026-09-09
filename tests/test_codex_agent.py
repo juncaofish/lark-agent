@@ -1,10 +1,19 @@
+import asyncio
 import json
 from pathlib import Path
+
+import pytest
 
 from app.config import Settings
 from app.database import Repository
 from app.services.codex_agent import CodexAgent
-from app.services.codex_app_server import TurnOutcome, _progress_text
+from app.services.codex_app_server import (
+    CodexAppServer,
+    TurnExecutionTimeout,
+    TurnOutcome,
+    TurnStartTimeout,
+    _progress_text,
+)
 
 
 class FakeAppServer:
@@ -95,6 +104,91 @@ async def test_resumes_persisted_thread_after_restart(tmp_path: Path) -> None:
         "web_search": "live",
     }
     assert server.turn_thread_ids == ["thread_existing"]
+
+
+async def test_serializes_turns_for_same_chat(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    repository = Repository(settings.database_path)
+    repository.initialize()
+    server = FakeAppServer()
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def start_turn(params, timeout, on_progress=None):
+        del timeout, on_progress
+        server.turn_thread_ids.append(str(params["threadId"]))
+        if len(server.turn_thread_ids) == 1:
+            first_started.set()
+            await release_first.wait()
+        return TurnOutcome(
+            thread_id=str(params["threadId"]),
+            turn_id=f"turn_{len(server.turn_thread_ids)}",
+            status="completed",
+            final_text=json.dumps({"status": "completed", "message": "完成"}),
+        )
+
+    server.start_turn = start_turn  # type: ignore[method-assign]
+    agent = CodexAgent(settings, repository, server)  # type: ignore[arg-type]
+
+    first = asyncio.create_task(agent.run("oc_1", "第一个请求"))
+    await first_started.wait()
+    second = asyncio.create_task(agent.run("oc_1", "第二个请求"))
+    await asyncio.sleep(0)
+
+    assert server.turn_thread_ids == ["thread_1"]
+    release_first.set()
+    await asyncio.gather(first, second)
+    assert server.turn_thread_ids == ["thread_1", "thread_1"]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_message"),
+    [
+        (TurnStartTimeout(30), "Codex 启动本轮请求超时（30s）"),
+        (TurnExecutionTimeout("thread_1", "turn_1", 3600), "Codex 执行超时（3600s）"),
+    ],
+)
+async def test_timeout_discards_thread(
+    tmp_path: Path, error: TimeoutError, expected_message: str
+) -> None:
+    settings = make_settings(tmp_path)
+    repository = Repository(settings.database_path)
+    repository.initialize()
+    server = FakeAppServer()
+
+    async def start_turn(params, timeout, on_progress=None):
+        del params, timeout, on_progress
+        raise error
+
+    server.start_turn = start_turn  # type: ignore[method-assign]
+    agent = CodexAgent(settings, repository, server)  # type: ignore[arg-type]
+
+    result = await agent.run("oc_1", "请求")
+
+    assert result.message == expected_message
+    assert result.exit_code == 124
+    assert repository.get_codex_thread("oc_1") is None
+
+
+async def test_interrupts_app_server_turn_on_execution_timeout() -> None:
+    server = CodexAppServer()
+    requests: list[tuple[str, dict[str, object], int]] = []
+
+    async def request(method, params, timeout=30):
+        requests.append((method, params, timeout))
+        if method == "turn/start":
+            return {"turn": {"id": "turn_1"}}
+        return {}
+
+    server.request = request  # type: ignore[method-assign]
+
+    with pytest.raises(TurnExecutionTimeout):
+        await server.start_turn({"threadId": "thread_1"}, timeout=0)
+
+    assert requests == [
+        ("turn/start", {"threadId": "thread_1"}, 30),
+        ("turn/interrupt", {"threadId": "thread_1", "turnId": "turn_1"}, 5),
+    ]
 
 
 def test_formats_command_progress() -> None:

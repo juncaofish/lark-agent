@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     codex_network_access: str = "enabled"
     codex_web_search: str = "live"
     codex_timeout_seconds: int = Field(default=3600, ge=30, le=3600)
-    codex_max_concurrent: int = Field(default=1, ge=1, le=4)
+    codex_max_concurrent: int = Field(default=5, ge=1, le=5)
     codex_agent_dir: Path = Path("agent")
     codex_disable_mcp_servers: bool = True
     internal_events_url: str = "http://127.0.0.1:20020/internal/events"

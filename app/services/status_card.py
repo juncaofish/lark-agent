@@ -8,15 +8,17 @@ _BARE_FEISHU_DOCUMENT_URL = re.compile(
 )
 
 
-def build_progress_card(steps: list[str]) -> dict[str, object]:
+def build_progress_card(steps: list[str], elapsed_seconds: int = 0) -> dict[str, object]:
     details = "\n\n".join(f"**{index}.** {step}" for index, step in enumerate(steps[-6:], 1))
+    hours, remainder = divmod(max(0, elapsed_seconds), 3600)
+    minutes, seconds = divmod(remainder, 60)
     return _card(
         title="Codex 正在处理",
         tag="进行中",
         template="blue",
         background="blue-50",
         foreground="blue",
-        focus="光速施工中...",
+        focus=f"光速施工中... 已用时 {hours:02d}:{minutes:02d}:{seconds:02d}",
         details=details or "任务已接收，正在准备执行步骤",
     )
 
