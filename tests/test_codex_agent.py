@@ -144,8 +144,8 @@ async def test_serializes_turns_for_same_chat(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("error", "expected_message"),
     [
-        (TurnStartTimeout(30), "Codex 启动本轮请求超时（30s）"),
-        (TurnExecutionTimeout("thread_1", "turn_1", 3600), "Codex 执行超时（3600s）"),
+        (TurnStartTimeout(30), "Buddy 启动本轮请求超时（30s）"),
+        (TurnExecutionTimeout("thread_1", "turn_1", 3600), "Buddy 执行超时（3600s）"),
     ],
 )
 async def test_timeout_discards_thread(

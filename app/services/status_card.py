@@ -13,7 +13,7 @@ def build_progress_card(steps: list[str], elapsed_seconds: int = 0) -> dict[str,
     hours, remainder = divmod(max(0, elapsed_seconds), 3600)
     minutes, seconds = divmod(remainder, 60)
     return _card(
-        title="Codex 正在处理",
+        title="Buddy 正在处理",
         tag="进行中",
         template="blue",
         background="blue-50",
@@ -25,7 +25,7 @@ def build_progress_card(steps: list[str], elapsed_seconds: int = 0) -> dict[str,
 
 def build_result_card(text: str) -> dict[str, object]:
     return _card(
-        title="Codex 回复",
+        title="Buddy 回复",
         tag="已完成",
         template="green",
         background="green-50",

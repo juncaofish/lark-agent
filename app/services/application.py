@@ -97,7 +97,7 @@ class GatewayService:
                 return
             if parsed.kind == "reset":
                 reset = await self.codex.reset(event.chat_id)
-                message = "已创建新的会话上下文。" if reset else "当前会话还没有 Codex 上下文。"
+                message = "已创建新的会话上下文。" if reset else "当前会话还没有 Buddy 上下文。"
                 await self.feishu.reply_text(event.message_id, message)
                 return
             if parsed.kind == "agent":
@@ -182,7 +182,7 @@ class GatewayService:
                 await self._finish_status(
                     event.message_id,
                     status_message_id,
-                    "Codex 返回了不安全的确认请求，已拒绝。",
+                    "Buddy 返回了不安全的确认请求，已拒绝。",
                 )
                 return
             token = await asyncio.to_thread(

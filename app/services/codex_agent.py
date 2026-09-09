@@ -84,20 +84,20 @@ class CodexAgent:
             except TurnStartTimeout as exc:
                 await self._discard_thread(chat_id, thread_id)
                 return self._failed(
-                    f"Codex 启动本轮请求超时（{exc.timeout_seconds}s）", started, 124
+                    f"Buddy 启动本轮请求超时（{exc.timeout_seconds}s）", started, 124
                 )
             except TurnExecutionTimeout as exc:
                 await self._discard_thread(chat_id, thread_id)
                 return self._failed(
-                    f"Codex 执行超时（{exc.timeout_seconds}s）", started, 124
+                    f"Buddy 执行超时（{exc.timeout_seconds}s）", started, 124
                 )
             except TimeoutError:
                 await self._discard_thread(chat_id, thread_id)
-                return self._failed("Codex 会话初始化超时（60s）", started, 124)
+                return self._failed("Buddy 会话初始化超时（60s）", started, 124)
             except AppServerError:
                 await self._discard_thread(chat_id, thread_id)
                 logger.exception("codex_app_server_request_failed chat_id=%s", chat_id)
-                return self._failed("Codex app-server 执行失败，请查看 API 日志。", started, 1)
+                return self._failed("Buddy 执行失败，请查看 API 日志。", started, 1)
 
             duration_ms = round((time.monotonic() - started) * 1000)
             await asyncio.to_thread(self.repository.record_codex_turn, chat_id)
@@ -112,7 +112,7 @@ class CodexAgent:
             if outcome.status != "completed":
                 return AgentResult(
                     status="failed",
-                    message=outcome.error or f"Codex turn 状态：{outcome.status}",
+                    message=outcome.error or f"Buddy 任务状态：{outcome.status}",
                     exit_code=1,
                     duration_ms=duration_ms,
                     thread_id=thread_id,
@@ -199,7 +199,7 @@ class CodexAgent:
             logger.error("invalid_codex_response thread_id=%s response=%s", thread_id, raw[-1000:])
             return AgentResult(
                 status="failed",
-                message="Codex 返回了无法解析的结果，请查看 API 日志。",
+                message="Buddy 返回了无法解析的结果，请查看 API 日志。",
                 exit_code=1,
                 duration_ms=duration_ms,
                 thread_id=thread_id,

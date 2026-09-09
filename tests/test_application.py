@@ -82,6 +82,14 @@ def event(content: str, message_id: str = "om_1") -> MessageEvent:
     return MessageEvent(message_id, "ou_allowed", "oc_1", "p2p", "text", content)
 
 
+def test_status_cards_use_buddy_branding() -> None:
+    progress = build_progress_card([])
+    result = build_result_card("完成")
+
+    assert progress["header"]["title"]["content"] == "Buddy 正在处理"
+    assert result["header"]["title"]["content"] == "Buddy 回复"
+
+
 async def test_executes_and_replies(tmp_path: Path) -> None:
     config = settings(tmp_path)
     repository = Repository(config.database_path)
