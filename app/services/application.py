@@ -1,23 +1,32 @@
 import asyncio
 import json
 import logging
+import re
+from pathlib import Path
 
 from app.config import Settings
 from app.database import Repository
-from app.models import CommandResult, MessageEvent
+from app.models import CardActionEvent, CommandResult, MessageEvent
 from app.services.codex_agent import CodexAgent
 from app.services.command_policy import PolicyError, parse_input, validate_argv
 from app.services.command_runner import CommandRunner
 from app.services.feishu_client import FeishuClient
-from app.services.status_card import build_progress_card, build_result_card
+from app.services.status_card import (
+    build_interrupted_card,
+    build_new_session_card,
+    build_progress_card,
+    build_result_card,
+)
 
 logger = logging.getLogger(__name__)
+IMAGE_KEY = re.compile(r"\bimg_[A-Za-z0-9_-]+\b")
 
 HELP_TEXT = """可用格式：
 lark <domain> <command> [flags]
 lark status
 lark confirm <token>
-lark 新会话
+新会话 / 重启会话
+停止 / 取消
 
 示例：
 lark whoami
@@ -43,35 +52,83 @@ class GatewayService:
         self.feishu = feishu
         self.codex = codex
 
+    async def handle_card_action(self, event: CardActionEvent) -> None:
+        if event.operator_id not in self.settings.allowed_senders or event.action_tag != "button":
+            return
+        action = _parse_json(event.action_value)
+        if action.get("action") == "reset_codex_session":
+            reset = await self.codex.reset(event.chat_id)
+            await self.feishu.update_card(event.message_id, build_new_session_card())
+            logger.info(
+                "card_session_reset event_id=%s chat_id=%s had_context=%s",
+                event.event_id,
+                event.chat_id,
+                reset,
+            )
+            return
+        request_id = action.get("request_message_id")
+        if action.get("action") != "stop_codex" or not isinstance(request_id, str):
+            return
+        interrupted = await self.codex.interrupt(event.chat_id, request_id)
+        logger.info(
+            "card_stop_requested event_id=%s chat_id=%s request_id=%s active=%s",
+            event.event_id,
+            event.chat_id,
+            request_id,
+            interrupted,
+        )
+
     async def handle_message(self, event: MessageEvent) -> None:
-        if event.sender_type != "user" or event.message_type != "text":
+        if event.sender_type != "user" or event.message_type not in {
+            "text",
+            "image",
+            "post",
+        }:
             return
         if event.sender_id not in self.settings.allowed_senders:
             logger.warning("ignored unauthorized sender=%s", event.sender_id)
             return
-        try:
-            parsed = parse_input(
-                event.content,
-                self.settings.command_prefix,
-                self.settings.allowed_domains,
-                event.mentions,
-                require_prefix=self._requires_prefix(event),
-            )
-        except PolicyError as exc:
-            if self.repository.claim_message(event.message_id, event.sender_id):
-                await self.feishu.reply_text(event.message_id, f"请求被拒绝：{exc}")
+        if event.message_type in {"image", "post"}:
+            if self._requires_prefix(event):
+                return
+            parsed = None
+        else:
+            try:
+                parsed = parse_input(
+                    event.content,
+                    self.settings.command_prefix,
+                    self.settings.allowed_domains,
+                    event.mentions,
+                    require_prefix=self._requires_prefix(event),
+                )
+            except PolicyError as exc:
+                if self.repository.claim_message(event.message_id, event.sender_id):
+                    await self.feishu.reply_text(event.message_id, f"请求被拒绝：{exc}")
+                return
+            if parsed is None:
+                return
+        if not self.repository.claim_message(event.message_id, event.sender_id):
             return
-        if parsed is None or not self.repository.claim_message(event.message_id, event.sender_id):
+        if parsed is not None and parsed.kind == "stop":
+            interrupted = await self.codex.interrupt(event.chat_id)
+            message = "正在停止当前任务。" if interrupted else "当前没有正在执行的任务。"
+            await self.feishu.reply_text(event.message_id, message)
             return
         reaction_types = tuple(
             dict.fromkeys(
                 (self.settings.working_reaction, self.settings.secondary_working_reaction)
             )
         )
-        reaction_ids = await asyncio.gather(
-            *(self._add_working_reaction(event.message_id, value) for value in reaction_types)
+        added_reactions = await asyncio.gather(
+            *(self._add_reaction(event.message_id, value) for value in reaction_types),
+            self._add_reaction(event.message_id, "CheckMark"),
         )
+        reaction_ids = added_reactions[: len(reaction_types)]
         try:
+            if event.message_type in {"image", "post"}:
+                await self._run_visual_message_and_reply(event)
+                return
+            assert parsed is not None
             if parsed.kind == "help":
                 await self.feishu.reply_text(event.message_id, HELP_TEXT)
                 return
@@ -97,7 +154,11 @@ class GatewayService:
                 return
             if parsed.kind == "reset":
                 reset = await self.codex.reset(event.chat_id)
-                message = "已创建新的会话上下文。" if reset else "当前会话还没有 Buddy 上下文。"
+                message = (
+                    "已清空 Buddy 上下文，下一条消息将使用全新会话。"
+                    if reset
+                    else "当前会话还没有 Buddy 上下文。"
+                )
                 await self.feishu.reply_text(event.message_id, message)
                 return
             if parsed.kind == "agent":
@@ -114,6 +175,42 @@ class GatewayService:
                     )
                 )
 
+    async def _run_visual_message_and_reply(self, event: MessageEvent) -> None:
+        image_keys = tuple(dict.fromkeys(IMAGE_KEY.findall(event.content)))
+        if event.message_type == "image" and not image_keys:
+            await self._reply_image_error(event.message_id, "无法识别图片资源，请重新发送图片。")
+            return
+        image_paths: list[Path] = []
+        try:
+            for image_key in image_keys:
+                image_paths.append(
+                    await self.feishu.download_image(event.message_id, image_key)
+                )
+        except Exception:
+            logger.exception("failed to download image message_id=%s", event.message_id)
+            for image_path in image_paths:
+                image_path.unlink(missing_ok=True)
+            await self._reply_image_error(event.message_id, "图片下载失败，请稍后重试。")
+            return
+        query = (
+            "请分析用户发送的这张图片，并直接说明图片中的内容。"
+            if event.message_type == "image"
+            else f"请结合用户发送的文字和图片处理请求。\n\n{event.content}"
+        )
+        try:
+            await self._run_agent_and_reply(
+                event,
+                query,
+                image_paths=tuple(image_paths),
+            )
+        finally:
+            for image_path in image_paths:
+                image_path.unlink(missing_ok=True)
+
+    async def _reply_image_error(self, message_id: str, text: str) -> None:
+        reply_id = await self.feishu.reply_text(message_id, text)
+        await self._add_reaction(reply_id, "FACEPALM")
+
     def _requires_prefix(self, event: MessageEvent) -> bool:
         if event.chat_type == "p2p" and self.settings.prefix_optional_in_p2p:
             return False
@@ -123,12 +220,12 @@ class GatewayService:
             and self.settings.prefix_optional_after_group_mention
         )
 
-    async def _add_working_reaction(self, message_id: str, reaction_type: str) -> str | None:
+    async def _add_reaction(self, message_id: str, reaction_type: str) -> str | None:
         started = asyncio.get_running_loop().time()
         try:
             reaction_id = await self.feishu.add_reaction(message_id, reaction_type)
             logger.info(
-                "working_reaction_added message_id=%s reaction_type=%s duration_ms=%s",
+                "reaction_added message_id=%s reaction_type=%s duration_ms=%s",
                 message_id,
                 reaction_type,
                 round((asyncio.get_running_loop().time() - started) * 1000),
@@ -136,7 +233,7 @@ class GatewayService:
             return reaction_id
         except Exception:
             logger.exception(
-                "failed to add working reaction message_id=%s reaction_type=%s",
+                "failed to add reaction message_id=%s reaction_type=%s",
                 message_id,
                 reaction_type,
             )
@@ -148,11 +245,15 @@ class GatewayService:
         except Exception:
             logger.exception("failed to remove working reaction message_id=%s", message_id)
 
-    async def _run_agent_and_reply(self, event: MessageEvent, query: str) -> None:
+    async def _run_agent_and_reply(
+        self, event: MessageEvent, query: str, image_paths: tuple[Path, ...] = ()
+    ) -> None:
         status_message_id = await self._start_status(event.message_id)
         progress_queue: asyncio.Queue[str | None] = asyncio.Queue()
         progress_task = (
-            asyncio.create_task(self._stream_status(status_message_id, progress_queue))
+            asyncio.create_task(
+                self._stream_status(status_message_id, event.message_id, progress_queue)
+            )
             if status_message_id
             else None
         )
@@ -161,7 +262,13 @@ class GatewayService:
             progress_queue.put_nowait(text)
 
         try:
-            result = await self.codex.run(event.chat_id, query, on_progress=update_status)
+            result = await self.codex.run(
+                event.chat_id,
+                query,
+                request_id=event.message_id,
+                on_progress=update_status,
+                image_paths=image_paths,
+            )
         finally:
             if progress_task:
                 progress_queue.put_nowait(None)
@@ -183,6 +290,7 @@ class GatewayService:
                     event.message_id,
                     status_message_id,
                     "Buddy 返回了不安全的确认请求，已拒绝。",
+                    reactions=("FACEPALM",),
                 )
                 return
             token = await asyncio.to_thread(
@@ -199,14 +307,29 @@ class GatewayService:
                 f"{result.message}\n尚未执行。\n"
                 f"确认：lark confirm {token}\n"
                 f"有效期：{self.settings.approval_ttl_seconds // 60} 分钟",
+                reactions=("DONE",),
             )
             return
+        interrupted = result.status == "interrupted"
+        if interrupted:
+            reactions: tuple[str, ...] = ()
+        elif result.status == "completed" and result.exit_code == 0:
+            reactions = ("DONE", "PARTY")
+        else:
+            reactions = ("FACEPALM",)
         await self._finish_status(
-            event.message_id, status_message_id, self._truncate(result.message)
+            event.message_id,
+            status_message_id,
+            self._truncate(result.message),
+            reactions=reactions,
+            interrupted=interrupted,
         )
 
     async def _stream_status(
-        self, status_message_id: str, queue: asyncio.Queue[str | None]
+        self,
+        status_message_id: str,
+        request_message_id: str,
+        queue: asyncio.Queue[str | None],
     ) -> None:
         steps: list[str] = []
         loop = asyncio.get_running_loop()
@@ -237,7 +360,8 @@ class GatewayService:
                 continue
             try:
                 await self.feishu.update_card(
-                    status_message_id, build_progress_card(steps, elapsed_seconds)
+                    status_message_id,
+                    build_progress_card(steps, elapsed_seconds, request_message_id),
                 )
                 last_render = render
             except Exception:
@@ -246,27 +370,35 @@ class GatewayService:
 
     async def _start_status(self, reply_to_message_id: str) -> str | None:
         try:
-            return await self.feishu.reply_card(reply_to_message_id, build_progress_card([]))
+            return await self.feishu.reply_card(
+                reply_to_message_id,
+                build_progress_card([], request_message_id=reply_to_message_id),
+            )
         except Exception:
             logger.exception("failed to create status reply message_id=%s", reply_to_message_id)
             return None
 
     async def _finish_status(
-        self, reply_to_message_id: str, status_message_id: str | None, text: str
+        self,
+        reply_to_message_id: str,
+        status_message_id: str | None,
+        text: str,
+        reactions: tuple[str, ...],
+        interrupted: bool = False,
     ) -> None:
         final_message_id = status_message_id
         if status_message_id:
             try:
-                await self.feishu.update_card(status_message_id, build_result_card(text))
+                card = build_interrupted_card(text) if interrupted else build_result_card(text)
+                await self.feishu.update_card(status_message_id, card)
             except Exception:
                 logger.exception("failed to finalize status message_id=%s", status_message_id)
                 final_message_id = None
         if not final_message_id:
             final_message_id = await self.feishu.reply_text(reply_to_message_id, text)
-        try:
-            await self.feishu.add_reaction(final_message_id, "DONE")
-        except Exception:
-            logger.exception("failed to add completion reaction message_id=%s", final_message_id)
+        await asyncio.gather(
+            *(self._add_reaction(final_message_id, reaction) for reaction in reactions)
+        )
 
     async def _execute_and_reply(
         self, event: MessageEvent, argv: tuple[str, ...], allow_approval: bool

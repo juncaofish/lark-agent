@@ -8,25 +8,47 @@ _BARE_FEISHU_DOCUMENT_URL = re.compile(
 )
 
 
-def build_progress_card(steps: list[str], elapsed_seconds: int = 0) -> dict[str, object]:
+def build_progress_card(
+    steps: list[str], elapsed_seconds: int = 0, request_message_id: str = ""
+) -> dict[str, object]:
     details = "\n\n".join(f"**{index}.** {step}" for index, step in enumerate(steps[-6:], 1))
     elapsed_seconds = max(0, elapsed_seconds)
-    spinner = ("◐", "◓", "◑", "◒")[elapsed_seconds % 4]
+    animation_frame = ("🧱", "💨")[elapsed_seconds % 2]
     hours, remainder = divmod(elapsed_seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
-    return _card(
+    card = _card(
         title="Buddy 正在处理",
         tag="进行中",
         template="blue",
         background="blue-50",
         foreground="blue",
-        focus=f"光速施工中... {spinner} 已用时 {hours:02d}:{minutes:02d}:{seconds:02d}",
+        focus=f"光速施工中... {animation_frame} 已用时 {hours:02d}:{minutes:02d}:{seconds:02d}",
         details=details or "任务已接收，正在准备执行步骤",
     )
+    if request_message_id:
+        card["body"]["elements"].append(  # type: ignore[index]
+            {
+                "tag": "button",
+                "element_id": "stop_task",
+                "text": {"tag": "plain_text", "content": "停止"},
+                "type": "danger",
+                "size": "small",
+                "behaviors": [
+                    {
+                        "type": "callback",
+                        "value": {
+                            "action": "stop_codex",
+                            "request_message_id": request_message_id,
+                        },
+                    }
+                ],
+            }
+        )
+    return card
 
 
 def build_result_card(text: str) -> dict[str, object]:
-    return _card(
+    card = _card(
         title="Buddy 回复",
         tag="已完成",
         template="green",
@@ -34,6 +56,56 @@ def build_result_card(text: str) -> dict[str, object]:
         foreground="green",
         focus=None,
         details=_safe_markdown(text),
+    )
+    _append_new_session_button(card)
+    return card
+
+
+def build_interrupted_card(text: str = "任务已中断。") -> dict[str, object]:
+    card = _card(
+        title="Buddy 已停止",
+        tag="已中断",
+        template="grey",
+        background="grey-50",
+        foreground="grey",
+        focus=None,
+        details=_safe_markdown(text),
+    )
+    _append_new_session_button(card)
+    return card
+
+
+def build_new_session_card() -> dict[str, object]:
+    return _card(
+        title="Buddy 新会话",
+        tag="已就绪",
+        template="blue",
+        background="blue-50",
+        foreground="blue",
+        focus=None,
+        details="上下文已清空，下一条消息将从全新会话开始。",
+    )
+
+
+def _append_new_session_button(card: dict[str, object]) -> None:
+    card["body"]["elements"].append(  # type: ignore[index]
+        {
+            "tag": "button",
+            "element_id": "new_session",
+            "text": {"tag": "plain_text", "content": "开始新会话"},
+            "type": "primary_filled",
+            "width": "fill",
+            "behaviors": [
+                {"type": "callback", "value": {"action": "reset_codex_session"}}
+            ],
+            "confirm": {
+                "title": {"tag": "plain_text", "content": "开始新会话？"},
+                "text": {
+                    "tag": "plain_text",
+                    "content": "当前上下文将被清空，正在执行的任务也会停止。",
+                },
+            },
+        }
     )
 
 

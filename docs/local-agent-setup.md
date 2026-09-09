@@ -62,8 +62,9 @@ export LARK_GATEWAY_PROFILE=your_profile
 
 1. 应用已开启“机器人”能力。
 2. 事件订阅选择“使用长连接接收事件”。
-3. 已订阅 `im.message.receive_v1`。
-4. 应用已开通读取私聊消息和机器人发送消息所需权限。
+3. 已订阅 `im.message.receive_v1`，并在“事件与回调 → 回调配置”中启用卡片回调，
+   以接收 `card.action.trigger`。
+4. 应用已开通读取私聊消息、下载消息资源（`im:message:readonly`）和机器人发送消息所需权限。
 5. 日历、任务、云文档等业务权限按实际需求开通。
 6. 创建并发布应用版本，使配置和权限生效。
 
@@ -174,7 +175,7 @@ make stop     # 停止服务
 make dev      # 前台开发模式，代码变更后自动重载
 ```
 
-修改 `.env`、飞书 profile 或 Codex 登录态后，运行 `make restart`。发送“新会话”可清除当前飞书会话对应的 Codex thread，不影响其他会话。
+修改 `.env`、飞书 profile 或 Codex 登录态后，运行 `make restart`。完成或中断卡片上的“开始新会话”按钮可清除当前飞书会话对应的 Codex thread，不影响其他会话；文字“新会话”仍作为兜底入口。
 
 ## 8. 常见问题
 
@@ -207,7 +208,7 @@ lark-cli whoami --profile "$LARK_GATEWAY_PROFILE"
 tail -n 100 logs/worker.log
 ```
 
-检查 profile、机器人能力、`im.message.receive_v1` 订阅、已发布的应用版本，以及发送者 Open ID 是否在 `GATEWAY_ALLOWED_SENDERS` 中。
+检查 profile、机器人能力、`im.message.receive_v1` 订阅、卡片回调配置、已发布的应用版本，以及发送者 Open ID 是否在 `GATEWAY_ALLOWED_SENDERS` 中。
 
 ### 飞书接口提示权限不足
 

@@ -5,9 +5,14 @@ from pydantic import SecretStr
 
 from app.config import Settings
 from app.database import Repository
-from app.models import AgentResult, CommandResult, MessageEvent
+from app.models import AgentResult, CardActionEvent, CommandResult, MessageEvent
 from app.services.application import GatewayService
-from app.services.status_card import build_progress_card, build_result_card
+from app.services.status_card import (
+    build_interrupted_card,
+    build_new_session_card,
+    build_progress_card,
+    build_result_card,
+)
 
 
 class FakeRunner:
@@ -21,13 +26,15 @@ class FakeRunner:
 
 
 class FakeFeishu:
-    def __init__(self, fail_edit: bool = False):
+    def __init__(self, fail_edit: bool = False, image_dir: Path | None = None):
         self.replies: list[tuple[str, str]] = []
         self.reactions_added: list[tuple[str, str]] = []
         self.reactions_removed: list[tuple[str, str]] = []
         self.card_replies: list[tuple[str, dict[str, object]]] = []
         self.card_updates: list[tuple[str, dict[str, object]]] = []
+        self.image_downloads: list[tuple[str, str]] = []
         self.fail_edit = fail_edit
+        self.image_dir = image_dir
 
     async def reply_text(self, message_id: str, text: str) -> str:
         self.replies.append((message_id, text))
@@ -49,22 +56,46 @@ class FakeFeishu:
     async def remove_reaction(self, message_id: str, reaction_id: str) -> None:
         self.reactions_removed.append((message_id, reaction_id))
 
+    async def download_image(self, message_id: str, image_key: str) -> Path:
+        self.image_downloads.append((message_id, image_key))
+        if self.image_dir is None:
+            raise RuntimeError("image unavailable")
+        image_path = self.image_dir / f"{image_key}.png"
+        image_path.write_bytes(b"image")
+        return image_path
+
 
 class FakeCodex:
     def __init__(self, result: AgentResult | None = None):
         self.result = result or AgentResult("completed", "已完成")
         self.calls: list[str] = []
+        self.image_paths: list[tuple[Path, ...]] = []
+        self.interrupts: list[tuple[str, str]] = []
+        self.resets: list[str] = []
+        self.interrupt_result = True
 
-    async def run(self, chat_id: str, query: str, on_progress=None) -> AgentResult:
-        del chat_id
+    async def run(
+        self,
+        chat_id: str,
+        query: str,
+        request_id: str = "",
+        on_progress=None,
+        image_paths: tuple[Path, ...] = (),
+    ) -> AgentResult:
+        del chat_id, request_id
         self.calls.append(query)
+        self.image_paths.append(image_paths)
         if on_progress:
             on_progress("调用工具：calendar / list_events")
             on_progress("工具结果：calendar / list_events · 成功，20ms")
         return self.result
 
+    async def interrupt(self, chat_id: str, request_id: str | None = None) -> bool:
+        self.interrupts.append((chat_id, request_id or ""))
+        return self.interrupt_result
+
     async def reset(self, chat_id: str) -> bool:
-        del chat_id
+        self.resets.append(chat_id)
         return True
 
 
@@ -158,7 +189,9 @@ async def test_natural_language_uses_codex(tmp_path: Path) -> None:
 
     assert codex.calls == ["帮我看看今天有哪些日程"]
     assert feishu.replies == []
-    assert feishu.card_replies == [("om_1", build_progress_card([]))]
+    assert feishu.card_replies == [
+        ("om_1", build_progress_card([], request_message_id="om_1"))
+    ]
     assert feishu.card_updates == [
         (
             "card_1",
@@ -166,7 +199,8 @@ async def test_natural_language_uses_codex(tmp_path: Path) -> None:
                 [
                     "调用工具：calendar / list_events",
                     "工具结果：calendar / list_events · 成功，20ms",
-                ]
+                ],
+                request_message_id="om_1",
             ),
         ),
         ("card_1", build_result_card("今天有两个日程")),
@@ -174,12 +208,82 @@ async def test_natural_language_uses_codex(tmp_path: Path) -> None:
     assert feishu.reactions_added == [
         ("om_1", "OnIt"),
         ("om_1", "Coffee"),
+        ("om_1", "CheckMark"),
         ("card_1", "DONE"),
+        ("card_1", "PARTY"),
     ]
     assert feishu.reactions_removed == [
         ("om_1", "reaction_1"),
         ("om_1", "reaction_2"),
     ]
+
+
+async def test_image_message_is_downloaded_and_sent_to_codex(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    runner = FakeRunner(CommandResult((), 0, "", "", 1))
+    image_path = tmp_path / "img_v3_abc123.png"
+    feishu = FakeFeishu(image_dir=tmp_path)
+    codex = FakeCodex(AgentResult("completed", "图片里是一只猫"))
+    service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
+    incoming = MessageEvent(
+        "om_image", "ou_allowed", "oc_1", "p2p", "image", "![Image](img_v3_abc123)"
+    )
+
+    await service.handle_message(incoming)
+
+    assert feishu.image_downloads == [("om_image", "img_v3_abc123")]
+    assert codex.calls == ["请分析用户发送的这张图片，并直接说明图片中的内容。"]
+    assert codex.image_paths == [(image_path,)]
+    assert not image_path.exists()
+    assert ("card_1", "PARTY") in feishu.reactions_added
+
+
+async def test_group_image_without_mention_is_ignored(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    runner = FakeRunner(CommandResult((), 0, "", "", 1))
+    feishu = FakeFeishu()
+    codex = FakeCodex()
+    service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
+    incoming = MessageEvent(
+        "om_image", "ou_allowed", "oc_1", "group", "image", "![Image](img_v3_abc123)"
+    )
+
+    await service.handle_message(incoming)
+
+    assert feishu.image_downloads == []
+    assert codex.calls == []
+
+
+async def test_post_message_sends_text_and_all_images_to_codex(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    runner = FakeRunner(CommandResult((), 0, "", "", 1))
+    feishu = FakeFeishu(image_dir=tmp_path)
+    codex = FakeCodex(AgentResult("completed", "两张图片的差异是..."))
+    service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
+    content = "请比较这两张图\n![Image](img_v3_first)\n![Image](img_v3_second)"
+    incoming = MessageEvent("om_post", "ou_allowed", "oc_1", "p2p", "post", content)
+
+    await service.handle_message(incoming)
+
+    assert feishu.image_downloads == [
+        ("om_post", "img_v3_first"),
+        ("om_post", "img_v3_second"),
+    ]
+    assert codex.calls == [f"请结合用户发送的文字和图片处理请求。\n\n{content}"]
+    assert codex.image_paths == [
+        (
+            tmp_path / "img_v3_first.png",
+            tmp_path / "img_v3_second.png",
+        )
+    ]
+    assert not (tmp_path / "img_v3_first.png").exists()
+    assert not (tmp_path / "img_v3_second.png").exists()
 
 
 async def test_unmentioned_group_message_is_ignored_without_prefix(tmp_path: Path) -> None:
@@ -209,14 +313,160 @@ async def test_agent_falls_back_to_final_reply_when_status_edit_fails(tmp_path: 
 
     await service.handle_message(event("帮我处理任务"))
 
-    assert feishu.card_replies == [("om_1", build_progress_card([]))]
+    assert feishu.card_replies == [
+        ("om_1", build_progress_card([], request_message_id="om_1"))
+    ]
     assert feishu.replies == [("om_1", "最终答案")]
     assert feishu.reactions_added == [
         ("om_1", "OnIt"),
         ("om_1", "Coffee"),
+        ("om_1", "CheckMark"),
         ("reply_1", "DONE"),
+        ("reply_1", "PARTY"),
     ]
     assert feishu.reactions_removed == [
         ("om_1", "reaction_1"),
         ("om_1", "reaction_2"),
     ]
+
+
+async def test_failed_agent_reply_uses_facepalm_reaction(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    runner = FakeRunner(CommandResult((), 0, "", "", 1))
+    feishu = FakeFeishu()
+    codex = FakeCodex(AgentResult("failed", "任务执行失败", exit_code=1))
+    service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
+
+    await service.handle_message(event("帮我处理任务"))
+
+    assert ("card_1", "FACEPALM") in feishu.reactions_added
+    assert ("card_1", "DONE") not in feishu.reactions_added
+    assert ("card_1", "PARTY") not in feishu.reactions_added
+
+
+async def test_authorized_stop_card_action_interrupts_matching_request(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    codex = FakeCodex()
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        FakeFeishu(),
+        codex,  # type: ignore[arg-type]
+    )
+    action = CardActionEvent(
+        "evt_1",
+        "ou_allowed",
+        "om_card",
+        "oc_1",
+        "button",
+        json.dumps({"action": "stop_codex", "request_message_id": "om_1"}),
+    )
+
+    await service.handle_card_action(action)
+
+    assert codex.interrupts == [("oc_1", "om_1")]
+
+
+async def test_unauthorized_stop_card_action_is_ignored(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    codex = FakeCodex()
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        FakeFeishu(),
+        codex,  # type: ignore[arg-type]
+    )
+    action = CardActionEvent(
+        "evt_1",
+        "ou_other",
+        "om_card",
+        "oc_1",
+        "button",
+        json.dumps({"action": "stop_codex", "request_message_id": "om_1"}),
+    )
+
+    await service.handle_card_action(action)
+
+    assert codex.interrupts == []
+
+
+async def test_new_session_card_action_resets_context_and_updates_card(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    codex = FakeCodex()
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        codex,  # type: ignore[arg-type]
+    )
+    action = CardActionEvent(
+        "evt_reset",
+        "ou_allowed",
+        "om_card",
+        "oc_1",
+        "button",
+        json.dumps({"action": "reset_codex_session"}),
+    )
+
+    await service.handle_card_action(action)
+
+    assert codex.resets == ["oc_1"]
+    assert feishu.card_updates == [("om_card", build_new_session_card())]
+
+
+async def test_stop_message_interrupts_without_starting_an_agent_turn(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    codex = FakeCodex()
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        codex,  # type: ignore[arg-type]
+    )
+
+    await service.handle_message(event("停止"))
+
+    assert codex.interrupts == [("oc_1", "")]
+    assert codex.calls == []
+    assert feishu.replies == [("om_1", "正在停止当前任务。")]
+    assert feishu.reactions_added == []
+
+
+async def test_interrupted_agent_uses_interrupted_card_without_reaction(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    codex = FakeCodex(AgentResult("interrupted", "任务已中断。", exit_code=130))
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        codex,  # type: ignore[arg-type]
+    )
+
+    await service.handle_message(event("长任务"))
+
+    assert feishu.card_updates[-1] == ("card_1", build_interrupted_card())
+    assert all(message_id != "card_1" for message_id, _ in feishu.reactions_added)

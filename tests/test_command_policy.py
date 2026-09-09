@@ -60,3 +60,19 @@ def test_parses_unprefixed_confirmation_when_prefix_is_optional() -> None:
     assert parsed is not None
     assert parsed.kind == "confirm"
     assert parsed.approval_token == "abc123"
+
+
+@pytest.mark.parametrize("command", ["新会话", "重启会话", "重新开始", "lark 新会话"])
+def test_parses_session_reset_commands(command: str) -> None:
+    parsed = parse_input(command, "lark", DOMAINS, require_prefix=False)
+
+    assert parsed is not None
+    assert parsed.kind == "reset"
+
+
+@pytest.mark.parametrize("command", ["停止", "取消", "stop", "lark stop"])
+def test_parses_stop_commands(command: str) -> None:
+    parsed = parse_input(command, "lark", DOMAINS, require_prefix=False)
+
+    assert parsed is not None
+    assert parsed.kind == "stop"

@@ -4,7 +4,7 @@ import logging
 import re
 import shlex
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +12,8 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[str], None]
+TurnStartedCallback = Callable[[str, str], Awaitable[None]]
+APP_SERVER_STREAM_LIMIT = 64 * 1024 * 1024
 SENSITIVE_NAME = re.compile(
     r"(?:authorization|cookie|password|passwd|secret|token|api[_-]?key)", re.IGNORECASE
 )
@@ -85,6 +87,7 @@ class CodexAppServer:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=APP_SERVER_STREAM_LIMIT,
             )
             assert self._process.stdout and self._process.stderr
             self._reader_task = asyncio.create_task(self._read_stdout(self._process.stdout))
@@ -150,6 +153,7 @@ class CodexAppServer:
         params: dict[str, object],
         timeout: int,
         on_progress: ProgressCallback | None = None,
+        on_started: TurnStartedCallback | None = None,
     ) -> TurnOutcome:
         thread_id = params.get("threadId")
         if on_progress and isinstance(thread_id, str):
@@ -164,6 +168,8 @@ class CodexAppServer:
             if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
                 raise AppServerError("turn/start returned no turn id")
             turn_id = turn["id"]
+            if on_started and isinstance(thread_id, str):
+                await on_started(thread_id, turn_id)
             if on_progress:
                 self._progress_callbacks[turn_id] = on_progress
             completed = self._completed_turns.pop(turn_id, None)
@@ -196,6 +202,13 @@ class CodexAppServer:
             if on_progress and isinstance(thread_id, str):
                 self._thread_progress_callbacks.pop(thread_id, None)
 
+    async def interrupt_turn(self, thread_id: str, turn_id: str) -> None:
+        await self.request(
+            "turn/interrupt",
+            {"threadId": thread_id, "turnId": turn_id},
+            timeout=5,
+        )
+
     async def _write(self, payload: dict[str, object]) -> None:
         process = self._process
         if not process or not process.stdin or process.returncode is not None:
@@ -206,6 +219,7 @@ class CodexAppServer:
             await process.stdin.drain()
 
     async def _read_stdout(self, stream: asyncio.StreamReader) -> None:
+        read_error: Exception | None = None
         try:
             async for raw_line in stream:
                 try:
@@ -219,9 +233,19 @@ class CodexAppServer:
                     await self._handle_server_request(payload)
                 elif "method" in payload:
                     self._handle_notification(payload)
+        except Exception as exc:
+            read_error = exc
+            logger.exception("codex_app_server_response_reader_failed")
         finally:
             details = "\n".join(self._stderr_lines)
-            error = AppServerError(f"Codex app-server connection closed: {details}")
+            reason = (
+                f"{type(read_error).__name__}: {read_error}"
+                if read_error
+                else "response stream closed"
+            )
+            error = AppServerError(
+                f"Codex app-server connection closed ({reason}): {details}"
+            )
             process = self._process
             if process and process.returncode is None:
                 logger.error("codex_app_server_response_stream_closed pid=%s", process.pid)

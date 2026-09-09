@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     codex_agent_dir: Path = Path("agent")
     codex_disable_mcp_servers: bool = True
     internal_events_url: str = "http://127.0.0.1:20020/internal/events"
+    internal_card_actions_url: str = "http://127.0.0.1:20020/internal/card-actions"
     command_timeout_seconds: int = Field(default=120, ge=1, le=1800)
     max_concurrent_commands: int = Field(default=2, ge=1, le=10)
     max_reply_chars: int = Field(default=3500, ge=500, le=10000)

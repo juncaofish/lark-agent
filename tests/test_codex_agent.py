@@ -8,6 +8,8 @@ from app.config import Settings
 from app.database import Repository
 from app.services.codex_agent import CodexAgent
 from app.services.codex_app_server import (
+    APP_SERVER_STREAM_LIMIT,
+    AppServerError,
     CodexAppServer,
     TurnExecutionTimeout,
     TurnOutcome,
@@ -22,6 +24,8 @@ class FakeAppServer:
     def __init__(self):
         self.requests: list[tuple[str, dict[str, object]]] = []
         self.turn_thread_ids: list[str] = []
+        self.turn_params: list[dict[str, object]] = []
+        self.interrupts: list[tuple[str, str]] = []
 
     async def start(self) -> None:
         return None
@@ -39,20 +43,27 @@ class FakeAppServer:
         return {"thread": {"id": params["threadId"]}}
 
     async def start_turn(
-        self, params: dict[str, object], timeout: int, on_progress=None
+        self, params: dict[str, object], timeout: int, on_progress=None, on_started=None
     ) -> TurnOutcome:
         del timeout
         del on_progress
         thread_id = str(params["threadId"])
         self.turn_thread_ids.append(thread_id)
+        self.turn_params.append(params)
+        turn_id = f"turn_{len(self.turn_thread_ids)}"
+        if on_started:
+            await on_started(thread_id, turn_id)
         return TurnOutcome(
             thread_id=thread_id,
-            turn_id=f"turn_{len(self.turn_thread_ids)}",
+            turn_id=turn_id,
             status="completed",
             final_text=json.dumps(
                 {"status": "completed", "message": "完成", "confirmation_argv": []}
             ),
         )
+
+    async def interrupt_turn(self, thread_id: str, turn_id: str) -> None:
+        self.interrupts.append((thread_id, turn_id))
 
 
 def make_settings(tmp_path: Path) -> Settings:
@@ -86,6 +97,22 @@ async def test_reuses_one_thread_for_same_chat(tmp_path: Path) -> None:
     assert repository.get_codex_thread("oc_1") == "thread_1"
 
 
+async def test_sends_local_image_as_turn_input(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    repository = Repository(settings.database_path)
+    repository.initialize()
+    server = FakeAppServer()
+    agent = CodexAgent(settings, repository, server)  # type: ignore[arg-type]
+    image_path = tmp_path / "image.png"
+
+    await agent.run("oc_1", "分析图片", image_paths=(image_path,))
+
+    assert server.turn_params[0]["input"] == [
+        {"type": "text", "text": agent._build_prompt("分析图片")},
+        {"type": "localImage", "path": str(image_path.resolve())},
+    ]
+
+
 async def test_resumes_persisted_thread_after_restart(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     repository = Repository(settings.database_path)
@@ -114,15 +141,18 @@ async def test_serializes_turns_for_same_chat(tmp_path: Path) -> None:
     first_started = asyncio.Event()
     release_first = asyncio.Event()
 
-    async def start_turn(params, timeout, on_progress=None):
+    async def start_turn(params, timeout, on_progress=None, on_started=None):
         del timeout, on_progress
         server.turn_thread_ids.append(str(params["threadId"]))
+        turn_id = f"turn_{len(server.turn_thread_ids)}"
+        if on_started:
+            await on_started(str(params["threadId"]), turn_id)
         if len(server.turn_thread_ids) == 1:
             first_started.set()
             await release_first.wait()
         return TurnOutcome(
             thread_id=str(params["threadId"]),
-            turn_id=f"turn_{len(server.turn_thread_ids)}",
+            turn_id=turn_id,
             status="completed",
             final_text=json.dumps({"status": "completed", "message": "完成"}),
         )
@@ -156,8 +186,8 @@ async def test_timeout_discards_thread(
     repository.initialize()
     server = FakeAppServer()
 
-    async def start_turn(params, timeout, on_progress=None):
-        del params, timeout, on_progress
+    async def start_turn(params, timeout, on_progress=None, on_started=None):
+        del params, timeout, on_progress, on_started
         raise error
 
     server.start_turn = start_turn  # type: ignore[method-assign]
@@ -168,6 +198,33 @@ async def test_timeout_discards_thread(
     assert result.message == expected_message
     assert result.exit_code == 124
     assert repository.get_codex_thread("oc_1") is None
+
+
+async def test_app_server_failure_has_actionable_message_and_error_id(
+    tmp_path: Path,
+) -> None:
+    settings = make_settings(tmp_path)
+    repository = Repository(settings.database_path)
+    repository.initialize()
+    server = FakeAppServer()
+
+    async def start_turn(params, timeout, on_progress=None, on_started=None):
+        del params, timeout, on_progress, on_started
+        raise AppServerError("Codex app-server connection closed")
+
+    server.start_turn = start_turn  # type: ignore[method-assign]
+    agent = CodexAgent(settings, repository, server)  # type: ignore[arg-type]
+
+    result = await agent.run("oc_1", "请求", request_id="om_1")
+
+    assert "原因：Codex 服务连接意外中断。" in result.message
+    assert "建议：点击“开始新会话”后重试。" in result.message
+    assert "错误编号：" in result.message
+    assert "本机日志：/root/lark-cli-gateway/logs/api.log" in result.message
+
+
+def test_app_server_stream_limit_supports_large_image_events() -> None:
+    assert APP_SERVER_STREAM_LIMIT == 64 * 1024 * 1024
 
 
 async def test_interrupts_app_server_turn_on_execution_timeout() -> None:
@@ -189,6 +246,77 @@ async def test_interrupts_app_server_turn_on_execution_timeout() -> None:
         ("turn/start", {"threadId": "thread_1"}, 30),
         ("turn/interrupt", {"threadId": "thread_1", "turnId": "turn_1"}, 5),
     ]
+
+
+async def test_interrupts_matching_active_request(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    repository = Repository(settings.database_path)
+    repository.initialize()
+    server = FakeAppServer()
+    started = asyncio.Event()
+    interrupted = asyncio.Event()
+
+    async def start_turn(params, timeout, on_progress=None, on_started=None):
+        del timeout, on_progress
+        thread_id = str(params["threadId"])
+        if on_started:
+            await on_started(thread_id, "turn_1")
+        started.set()
+        await interrupted.wait()
+        return TurnOutcome(thread_id, "turn_1", "interrupted", "")
+
+    async def interrupt_turn(thread_id: str, turn_id: str) -> None:
+        server.interrupts.append((thread_id, turn_id))
+        interrupted.set()
+
+    server.start_turn = start_turn  # type: ignore[method-assign]
+    server.interrupt_turn = interrupt_turn  # type: ignore[method-assign]
+    agent = CodexAgent(settings, repository, server)  # type: ignore[arg-type]
+
+    task = asyncio.create_task(agent.run("oc_1", "长任务", request_id="om_1"))
+    await started.wait()
+
+    assert not await agent.interrupt("oc_1", "om_other")
+    assert await agent.interrupt("oc_1", "om_1")
+    result = await task
+
+    assert server.interrupts == [("thread_1", "turn_1")]
+    assert result.status == "interrupted"
+    assert result.exit_code == 130
+
+
+async def test_reset_interrupts_active_turn_and_deletes_thread(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    repository = Repository(settings.database_path)
+    repository.initialize()
+    server = FakeAppServer()
+    started = asyncio.Event()
+    interrupted = asyncio.Event()
+
+    async def start_turn(params, timeout, on_progress=None, on_started=None):
+        del timeout, on_progress
+        thread_id = str(params["threadId"])
+        if on_started:
+            await on_started(thread_id, "turn_1")
+        started.set()
+        await interrupted.wait()
+        return TurnOutcome(thread_id, "turn_1", "interrupted", "")
+
+    async def interrupt_turn(thread_id: str, turn_id: str) -> None:
+        server.interrupts.append((thread_id, turn_id))
+        interrupted.set()
+
+    server.start_turn = start_turn  # type: ignore[method-assign]
+    server.interrupt_turn = interrupt_turn  # type: ignore[method-assign]
+    agent = CodexAgent(settings, repository, server)  # type: ignore[arg-type]
+    running = asyncio.create_task(agent.run("oc_1", "长任务", request_id="om_1"))
+
+    await started.wait()
+    assert await agent.reset("oc_1")
+    await running
+
+    assert server.interrupts == [("thread_1", "turn_1")]
+    assert repository.get_codex_thread("oc_1") is None
 
 
 async def test_app_server_is_not_ready_after_response_stream_closes() -> None:

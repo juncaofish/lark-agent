@@ -33,6 +33,31 @@ class MessageEvent:
 
 
 @dataclass(frozen=True)
+class CardActionEvent:
+    event_id: str
+    operator_id: str
+    message_id: str
+    chat_id: str
+    action_tag: str
+    action_value: str
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "CardActionEvent":
+        required = (
+            "event_id",
+            "operator_id",
+            "message_id",
+            "chat_id",
+            "action_tag",
+            "action_value",
+        )
+        missing = [key for key in required if not isinstance(payload.get(key), str)]
+        if missing:
+            raise ValueError(f"invalid card action fields: {', '.join(missing)}")
+        return cls(**{key: payload[key] for key in required})
+
+
+@dataclass(frozen=True)
 class CommandResult:
     argv: tuple[str, ...]
     exit_code: int

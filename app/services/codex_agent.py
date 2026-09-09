@@ -1,8 +1,11 @@
 import asyncio
 import json
 import logging
+import secrets
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 
 from app.config import Settings
 from app.database import Repository
@@ -15,6 +18,15 @@ from app.services.codex_app_server import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ActiveTurn:
+    request_id: str
+    thread_id: str = ""
+    turn_id: str = ""
+    cancel_requested: bool = False
+    interrupt_sent: bool = False
 
 
 class CodexAgent:
@@ -30,6 +42,7 @@ class CodexAgent:
         self._semaphore = asyncio.Semaphore(settings.codex_max_concurrent)
         self._chat_locks: dict[str, asyncio.Lock] = {}
         self._loaded_threads: set[str] = set()
+        self._active_turns: dict[str, ActiveTurn] = {}
         agent_dir = settings.codex_agent_dir.resolve()
         self._output_schema = json.loads((agent_dir / "response.schema.json").read_text())
         self._developer_instructions = (agent_dir / "AGENTS.md").read_text()
@@ -46,23 +59,48 @@ class CodexAgent:
         self._loaded_threads.clear()
 
     async def reset(self, chat_id: str) -> bool:
+        active = self._active_turns.get(chat_id)
+        if active:
+            active.cancel_requested = True
+            if active.thread_id and active.turn_id and not active.interrupt_sent:
+                await self._interrupt_active(active)
         async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
             thread_id = await asyncio.to_thread(self.repository.delete_codex_thread, chat_id)
             if thread_id:
                 self._loaded_threads.discard(thread_id)
-            return thread_id is not None
+            return thread_id is not None or active is not None
+
+    async def interrupt(self, chat_id: str, request_id: str | None = None) -> bool:
+        active = self._active_turns.get(chat_id)
+        if not active or (request_id is not None and active.request_id != request_id):
+            return False
+        active.cancel_requested = True
+        if active.thread_id and active.turn_id and not active.interrupt_sent:
+            await self._interrupt_active(active)
+        return True
 
     async def run(
         self,
         chat_id: str,
         request: str,
+        request_id: str = "",
         on_progress: Callable[[str], None] | None = None,
+        image_paths: tuple[Path, ...] = (),
     ) -> AgentResult:
         queued_at = time.monotonic()
         async with self._chat_locks.setdefault(chat_id, asyncio.Lock()), self._semaphore:
             queue_ms = round((time.monotonic() - queued_at) * 1000)
             started = time.monotonic()
             thread_id: str | None = None
+            active = ActiveTurn(request_id=request_id)
+            self._active_turns[chat_id] = active
+
+            async def turn_started(started_thread_id: str, turn_id: str) -> None:
+                active.thread_id = started_thread_id
+                active.turn_id = turn_id
+                if active.cancel_requested and not active.interrupt_sent:
+                    await self._interrupt_active(active)
+
             try:
                 thread_id = await self._get_or_create_thread(chat_id)
                 logger.info(
@@ -71,15 +109,23 @@ class CodexAgent:
                     thread_id,
                     queue_ms,
                 )
+                turn_input: list[dict[str, object]] = [
+                    {"type": "text", "text": self._build_prompt(request)}
+                ]
+                for image_path in image_paths:
+                    turn_input.append(
+                        {"type": "localImage", "path": str(image_path.resolve())}
+                    )
                 outcome = await self.app_server.start_turn(
                     {
                         "threadId": thread_id,
-                        "input": [{"type": "text", "text": self._build_prompt(request)}],
+                        "input": turn_input,
                         "effort": self.settings.codex_reasoning_effort,
                         "outputSchema": self._output_schema,
                     },
                     timeout=self.settings.codex_timeout_seconds,
                     on_progress=on_progress,
+                    on_started=turn_started,
                 )
             except TurnStartTimeout as exc:
                 await self._discard_thread(chat_id, thread_id)
@@ -94,10 +140,12 @@ class CodexAgent:
             except TimeoutError:
                 await self._discard_thread(chat_id, thread_id)
                 return self._failed("Buddy 会话初始化超时（60s）", started, 124)
-            except AppServerError:
+            except AppServerError as exc:
                 await self._discard_thread(chat_id, thread_id)
-                logger.exception("codex_app_server_request_failed chat_id=%s", chat_id)
-                return self._failed("Buddy 执行失败，请查看 API 日志。", started, 1)
+                return self._app_server_failure(exc, chat_id, request_id, started)
+            finally:
+                if self._active_turns.get(chat_id) is active:
+                    self._active_turns.pop(chat_id, None)
 
             duration_ms = round((time.monotonic() - started) * 1000)
             await asyncio.to_thread(self.repository.record_codex_turn, chat_id)
@@ -109,6 +157,14 @@ class CodexAgent:
                 outcome.status,
                 duration_ms,
             )
+            if outcome.status in {"interrupted", "cancelled", "canceled"}:
+                return AgentResult(
+                    status="interrupted",
+                    message="任务已中断。",
+                    exit_code=130,
+                    duration_ms=duration_ms,
+                    thread_id=thread_id,
+                )
             if outcome.status != "completed":
                 return AgentResult(
                     status="failed",
@@ -118,6 +174,40 @@ class CodexAgent:
                     thread_id=thread_id,
                 )
             return self._parse_result(outcome.final_text, thread_id, duration_ms)
+
+    async def _interrupt_active(self, active: ActiveTurn) -> None:
+        active.interrupt_sent = True
+        try:
+            await self.app_server.interrupt_turn(active.thread_id, active.turn_id)
+        except Exception:
+            active.interrupt_sent = False
+            raise
+
+    def _app_server_failure(
+        self,
+        exc: AppServerError,
+        chat_id: str,
+        request_id: str,
+        started: float,
+    ) -> AgentResult:
+        error_id = secrets.token_hex(4).upper()
+        reason, suggestion = _classify_app_server_error(str(exc))
+        logger.exception(
+            "codex_app_server_request_failed error_id=%s chat_id=%s request_id=%s",
+            error_id,
+            chat_id,
+            request_id,
+            exc_info=exc,
+        )
+        return self._failed(
+            "Buddy 暂时无法完成本次任务。\n\n"
+            f"原因：{reason}\n"
+            f"建议：{suggestion}\n"
+            f"错误编号：{error_id}\n"
+            "本机日志：/root/lark-cli-gateway/logs/api.log",
+            started,
+            1,
+        )
 
     async def _discard_thread(self, chat_id: str, thread_id: str | None) -> None:
         discarded = await asyncio.to_thread(self.repository.delete_codex_thread, chat_id)
@@ -196,10 +286,21 @@ class CodexAgent:
                 thread_id=thread_id,
             )
         except (json.JSONDecodeError, KeyError, TypeError):
-            logger.error("invalid_codex_response thread_id=%s response=%s", thread_id, raw[-1000:])
+            error_id = secrets.token_hex(4).upper()
+            logger.error(
+                "invalid_codex_response error_id=%s thread_id=%s response=%s",
+                error_id,
+                thread_id,
+                raw[-1000:],
+            )
             return AgentResult(
                 status="failed",
-                message="Buddy 返回了无法解析的结果，请查看 API 日志。",
+                message=(
+                    "Buddy 返回了无法识别的结果。\n\n"
+                    "建议：点击“开始新会话”后重试。\n"
+                    f"错误编号：{error_id}\n"
+                    "本机日志：/root/lark-cli-gateway/logs/api.log"
+                ),
                 exit_code=1,
                 duration_ms=duration_ms,
                 thread_id=thread_id,
@@ -212,7 +313,6 @@ class CodexAgent:
             exit_code=exit_code,
             duration_ms=round((time.monotonic() - started) * 1000),
         )
-
     def _build_prompt(self, request: str) -> str:
         return f"""处理下面这条来自已授权飞书用户的请求。
 
@@ -222,3 +322,17 @@ class CodexAgent:
 
 当前固定 lark-cli profile 是 {self.settings.lark_profile!r}，默认执行身份是
 {self.settings.lark_identity!r}。遵循开发者指令中的所有约束。最终只返回 schema 要求的 JSON。"""
+
+
+def _classify_app_server_error(error: str) -> tuple[str, str]:
+    normalized = error.lower()
+    context_errors = ("context_length", "context window", "too many tokens")
+    if any(value in normalized for value in context_errors):
+        return "当前会话上下文过大。", "点击“开始新会话”后重试。"
+    if any(value in normalized for value in ("rate_limit", "rate limit", "usage limit")):
+        return "Codex 当前受到调用频率或额度限制。", "稍后重试；持续出现时检查 Codex 额度。"
+    if any(value in normalized for value in ("unauthorized", "authentication", "login")):
+        return "Codex 登录状态失效或缺少权限。", "在本机重新登录 Codex 后重试。"
+    if any(value in normalized for value in ("connection closed", "broken pipe", "not running")):
+        return "Codex 服务连接意外中断。", "点击“开始新会话”后重试。"
+    return "Codex 服务返回异常。", "重试一次；若仍失败，请按错误编号查看日志。"

@@ -31,11 +31,13 @@ lark confirm <token>
 
 token 仅限发起人使用，默认 10 分钟过期。
 
-无法识别为精确 CLI 域的请求会交给 Codex。当前配置使用 `gpt-5.6-sol`、`low` 推理和 `danger-full-access` sandbox，并显式启用网络访问与实时 Web 搜索。Codex 可执行通用 shell/文件任务，并通过 `lark-cli` 完成飞书操作。精确 CLI 指令继续走快速路径，不消耗模型调用。
+无法识别为精确 CLI 域的请求会交给 Codex。私聊中直接发送图片或包含多张图片的图文消息时，Gateway 会保留正文、下载所有图片并交给 Codex 分析；临时图片会在本轮结束后删除。当前配置使用 `gpt-5.6-sol`、`low` 推理和 `danger-full-access` sandbox，并显式启用网络访问与实时 Web 搜索。Codex 可执行通用 shell/文件任务，并通过 `lark-cli` 完成飞书操作。精确 CLI 指令继续走快速路径，不消耗模型调用。
 
 每个飞书 `chat_id` 对应一个持久化 Codex thread。映射保存在 SQLite 的 `codex_sessions` 表中；API 重启后通过 `thread/resume` 恢复，后续消息通过 `turn/start` 继续同一上下文。发送 `新会话` 可解除当前 chat 的映射，下一条自然语言消息会创建新 thread。
 
-Gateway 接受任务后会立即并发添加 `OnIt`（正在做）和 `Coffee` reaction。自然语言任务会再回复一张临时状态卡片，持续展示 Codex 的工具名称、脱敏参数、执行结果和耗时；完成后同一张卡片会被替换为最终答案并添加 `DONE` reaction，不触发普通文本的“消息已编辑”提示，也不在聊天中遗留过程消息。最终回复完成后自动移除原消息上的工作 reaction。reaction 或状态更新失败不会中断任务，最终答案会降级为普通回复。
+Gateway 接受任务后会立即添加 `CheckMark`，并发添加 `OnIt`（正在做）和 `Coffee` reaction。自然语言任务会再回复一张临时状态卡片，持续展示 Codex 的工具名称、脱敏参数、执行结果和耗时；成功完成后同一张卡片会被替换为最终答案并添加 `DONE` 和 `PARTY` reaction，执行失败则添加 `FACEPALM`，不触发普通文本的“消息已编辑”提示，也不在聊天中遗留过程消息。最终回复完成后自动移除原消息上的工作 reaction，保留 `CheckMark`。reaction 或状态更新失败不会中断任务，最终答案会降级为普通回复。
+
+Codex 服务异常时，失败卡会展示原因分类、建议动作、可检索错误编号和本机日志路径。完整异常记录在 `logs/api.log`，可用 `rg <错误编号> logs/api.log` 定位。
 
 ## 首次安装
 
@@ -65,8 +67,13 @@ make stop
 ## 飞书后台要求
 
 - 当前 `lark-cli` profile 的应用已开启机器人能力。
-- 事件订阅使用长连接，并订阅 `im.message.receive_v1`。
-- 应用至少具备 `im:message.p2p_msg:readonly` 和机器人发消息权限。
+- 事件订阅使用长连接，同时订阅 `im.message.receive_v1` 和
+  `card.action.trigger`。施工卡片上的“停止”按钮会中断对应的 Codex turn。
+- 发送 `新会话`、`重启会话` 或 `重新开始` 会先中断当前 turn，再清空该聊天绑定的
+  Codex thread；无需删除飞书聊天记录。
+- 完成或中断后的卡片提供“开始新会话”按钮，确认后原地清空上下文并显示新会话已就绪。
+- 发送 `停止`、`取消` 或 `stop` 可直接中断当前任务，作为卡片按钮的兜底入口。
+- 应用至少具备 `im:message.p2p_msg:readonly`、`im:message:readonly` 和机器人发消息权限。
 - 权限或事件配置变更后，发布新的应用版本。
 
 ## HTTP 接口

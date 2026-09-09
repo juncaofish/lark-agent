@@ -45,8 +45,16 @@ def parse_input(
         not require_prefix and text == "status"
     ):
         return ParsedInput("status")
-    if text in {"新会话", "new session", f"{prefix} 新会话", f"/{prefix} 新会话"}:
+    reset_commands = {"新会话", "重启会话", "重新开始", "new session"}
+    if text in reset_commands or text in {
+        f"{prefix} {command}" for command in reset_commands
+    } or text in {f"/{prefix} {command}" for command in reset_commands}:
         return ParsedInput("reset")
+    stop_commands = {"停止", "取消", "stop", "cancel"}
+    if text in stop_commands or text in {
+        f"{prefix} {command}" for command in stop_commands
+    } or text in {f"/{prefix} {command}" for command in stop_commands}:
+        return ParsedInput("stop")
 
     approval_parts = text.split()
     if (

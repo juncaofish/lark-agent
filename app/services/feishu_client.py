@@ -1,7 +1,10 @@
 import json
 from hashlib import sha256
+from pathlib import Path
 
 from app.services.command_runner import CommandRunner
+
+IMAGE_DOWNLOAD_DIR = Path("/tmp/lark-cli-gateway-images")
 
 
 class FeishuClient:
@@ -108,6 +111,36 @@ class FeishuClient:
             )
         )
         _success_payload(result.exit_code, result.stdout, result.stderr)
+
+    async def download_image(self, message_id: str, image_key: str) -> Path:
+        output_dir = IMAGE_DOWNLOAD_DIR
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_root = output_dir.resolve()
+        filename = sha256(f"{message_id}:{image_key}".encode()).hexdigest()
+        result = await self.runner.run(
+            (
+                "im",
+                "+messages-resources-download",
+                "--message-id",
+                message_id,
+                "--file-key",
+                image_key,
+                "--type",
+                "image",
+                "--output",
+                str(output_dir / filename),
+                "--as",
+                "bot",
+            )
+        )
+        payload = _success_payload(result.exit_code, result.stdout, result.stderr)
+        saved_path = payload.get("saved_path")
+        if not isinstance(saved_path, str) or not saved_path:
+            raise RuntimeError("lark-cli image download response is missing saved_path")
+        path = Path(saved_path).resolve()
+        if not path.is_relative_to(output_root) or not path.is_file():
+            raise RuntimeError("lark-cli image download did not create a file")
+        return path
 
 
 def _error_message(raw: str) -> str:
