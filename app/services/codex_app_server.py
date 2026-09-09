@@ -64,12 +64,18 @@ class CodexAppServer:
 
     @property
     def is_ready(self) -> bool:
-        return self._process is not None and self._process.returncode is None
+        return (
+            self._process is not None
+            and self._process.returncode is None
+            and self._reader_task is not None
+            and not self._reader_task.done()
+        )
 
     async def start(self) -> None:
         async with self._lifecycle_lock:
             if self.is_ready:
                 return
+            await self._stop_unlocked()
             command = ["codex", "app-server"]
             if self.disable_mcp_servers:
                 command.extend(["--config", "mcp_servers={}"])
@@ -96,27 +102,30 @@ class CodexAppServer:
 
     async def stop(self) -> None:
         async with self._lifecycle_lock:
-            process = self._process
-            self._process = None
-            if process and process.stdin:
-                process.stdin.close()
-                with suppress(BrokenPipeError):
-                    await process.stdin.wait_closed()
-            if process and process.returncode is None:
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except TimeoutError:
-                    process.terminate()
-                    await process.wait()
-            for task in (self._reader_task, self._stderr_task):
-                if task:
-                    task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await task
-            self._reader_task = None
-            self._stderr_task = None
-            self._completed_turns.clear()
-            self._abandoned_turns.clear()
+            await self._stop_unlocked()
+
+    async def _stop_unlocked(self) -> None:
+        process = self._process
+        self._process = None
+        if process and process.stdin:
+            process.stdin.close()
+            with suppress(BrokenPipeError):
+                await process.stdin.wait_closed()
+        if process and process.returncode is None:
+            try:
+                await asyncio.wait_for(process.wait(), timeout=5)
+            except TimeoutError:
+                process.terminate()
+                await process.wait()
+        for task in (self._reader_task, self._stderr_task):
+            if task:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        self._reader_task = None
+        self._stderr_task = None
+        self._completed_turns.clear()
+        self._abandoned_turns.clear()
 
     async def request(
         self, method: str, params: dict[str, object], timeout: int = 30
@@ -213,6 +222,9 @@ class CodexAppServer:
         finally:
             details = "\n".join(self._stderr_lines)
             error = AppServerError(f"Codex app-server connection closed: {details}")
+            process = self._process
+            if process and process.returncode is None:
+                logger.error("codex_app_server_response_stream_closed pid=%s", process.pid)
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(error)

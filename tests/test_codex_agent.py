@@ -191,6 +191,16 @@ async def test_interrupts_app_server_turn_on_execution_timeout() -> None:
     ]
 
 
+async def test_app_server_is_not_ready_after_response_stream_closes() -> None:
+    server = CodexAppServer()
+    server._process = type("Process", (), {"returncode": None})()  # type: ignore[assignment]
+    server._reader_task = asyncio.create_task(asyncio.sleep(0))
+
+    await server._reader_task
+
+    assert not server.is_ready
+
+
 def test_formats_command_progress() -> None:
     started = _progress_text(
         "item/started",

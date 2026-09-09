@@ -1,4 +1,7 @@
-.PHONY: sync lint test check dev start stop status logs
+.PHONY: setup sync lint test check dev start stop restart status logs
+
+setup:
+	./scripts/setup.sh
 
 sync:
 	uv sync --all-groups
@@ -19,6 +22,10 @@ start:
 
 stop:
 	./scripts/stop.sh
+
+restart:
+	./scripts/stop.sh
+	./scripts/start.sh
 
 status:
 	./scripts/status.sh

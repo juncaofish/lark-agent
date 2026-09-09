@@ -37,24 +37,26 @@ token 仅限发起人使用，默认 10 分钟过期。
 
 Gateway 接受任务后会立即并发添加 `OnIt`（正在做）和 `Coffee` reaction。自然语言任务会再回复一张临时状态卡片，持续展示 Codex 的工具名称、脱敏参数、执行结果和耗时；完成后同一张卡片会被替换为最终答案并添加 `DONE` reaction，不触发普通文本的“消息已编辑”提示，也不在聊天中遗留过程消息。最终回复完成后自动移除原消息上的工作 reaction。reaction 或状态更新失败不会中断任务，最终答案会降级为普通回复。
 
-## 本机运行
+## 首次安装
 
-首次为自己或同事搭建时，请按[本机飞书 Agent Gateway 搭建指南](docs/local-agent-setup.md)完成飞书应用、`lark-cli`、Codex 和 Gateway 配置。
+完整步骤见[本机飞书 Agent Gateway 安装指南](docs/local-agent-setup.md)。首次安装需要先创建飞书应用并登录 `lark-cli` 和 Codex；项目初始化可通过一条命令完成：
 
 ```bash
-cp .env.example .env
-# 编辑允许的飞书 open_id 和管理 token
-uv sync --all-groups
+git clone git@github.com:spxix/lark-codex-agent.git lark-cli-gateway
+cd lark-cli-gateway
+make setup
+# 按提示在 .env 中填写飞书用户 Open ID 和 lark-cli profile
 make check
 make start
 make status
-curl http://127.0.0.1:20020/health
+curl -fsS http://127.0.0.1:20020/readyz
 ```
 
-查看日志和停止：
+常用运维命令：
 
 ```bash
 make logs
+make restart
 make stop
 ```
 
