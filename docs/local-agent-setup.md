@@ -224,6 +224,9 @@ tail -n 100 logs/worker.log
 
 检查 profile、机器人能力、`im.message.receive_v1` 和 `application.bot.menu_v6` 订阅、卡片回调配置、已发布的应用版本，以及发送者 Open ID 是否在 `GATEWAY_ALLOWED_SENDERS` 中。
 
+`application.bot.menu_v6` 仅用于自定义菜单，属于可选订阅。未订阅时 Gateway 仍会正常
+启动并处理消息和卡片；菜单消费者会在后台重试，订阅并发布版本后自动恢复。
+
 ### 飞书接口提示权限不足
 
 检查错误中的 `missing_scopes`。bot 缺权限时，在开发者后台开通应用权限并发布新版本；user 缺权限时还需执行：

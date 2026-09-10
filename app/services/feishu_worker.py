@@ -19,6 +19,9 @@ EVENT_ROUTES = (
     ("card.action.trigger", "internal_card_actions_url", CardActionEvent.from_dict),
     ("application.bot.menu_v6", "internal_menu_actions_url", MenuEvent.from_dict),
 )
+REQUIRED_EVENT_KEYS = frozenset(
+    {"im.message.receive_v1", "card.action.trigger"}
+)
 
 
 class FeishuWorker:
@@ -104,7 +107,7 @@ class FeishuWorker:
             return await process.wait()
         finally:
             self._ready_events.discard(event_key)
-            self.settings.worker_ready_file.unlink(missing_ok=True)
+            self._update_ready_file()
             if process.stdin:
                 process.stdin.close()
             if process.returncode is None:
@@ -125,17 +128,7 @@ class FeishuWorker:
             line = raw_line.decode(errors="replace").rstrip()
             if line.startswith(f"[event] ready event_key={event_key}"):
                 self._ready_events.add(event_key)
-                if len(self._ready_events) == len(EVENT_ROUTES):
-                    self.settings.worker_ready_file.parent.mkdir(parents=True, exist_ok=True)
-                    self.settings.worker_ready_file.write_text(
-                        json.dumps(
-                            {
-                                "ready_at": datetime.now(UTC).isoformat(),
-                                "event_keys": sorted(self._ready_events),
-                            }
-                        )
-                        + "\n"
-                    )
+                self._update_ready_file()
                 self._touch_heartbeat()
                 logger.info("event consumer ready event_key=%s", event_key)
             else:
@@ -173,6 +166,27 @@ class FeishuWorker:
     def _touch_heartbeat(self) -> None:
         self.settings.worker_heartbeat_file.parent.mkdir(parents=True, exist_ok=True)
         self.settings.worker_heartbeat_file.touch()
+
+    def _update_ready_file(self) -> None:
+        ready_file = self.settings.worker_ready_file
+        if not REQUIRED_EVENT_KEYS.issubset(self._ready_events):
+            ready_file.unlink(missing_ok=True)
+            return
+        ready_file.parent.mkdir(parents=True, exist_ok=True)
+        ready_file.write_text(
+            json.dumps(
+                {
+                    "ready_at": datetime.now(UTC).isoformat(),
+                    "event_keys": sorted(self._ready_events),
+                    "optional_event_keys": sorted(
+                        event_key
+                        for event_key, _, _ in EVENT_ROUTES
+                        if event_key not in REQUIRED_EVENT_KEYS
+                    ),
+                }
+            )
+            + "\n"
+        )
 
     def stop(self) -> None:
         self._stopping = True

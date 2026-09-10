@@ -89,6 +89,8 @@ API 和 worker，不会中断 updater 自身。
 - 当前 `lark-cli` profile 的应用已开启机器人能力。
 - 事件订阅使用长连接，同时订阅 `im.message.receive_v1` 和
   `card.action.trigger`、`application.bot.menu_v6`。施工卡片上的“停止”按钮会中断对应的 Codex turn。
+- `application.bot.menu_v6` 是可选订阅；未配置时菜单功能不可用，但不影响消息、卡片和
+  Gateway 就绪状态。worker 会持续重试，后台补订阅后自动启用。
 - 机器人菜单的 `pause_session`、`new_session`、`restart_service` 分别暂停当前任务、
   新建 Buddy 会话和重启 Gateway；重启就绪后机器人会主动通知点击者。
 - 发送 `新会话`、`重启会话` 或 `重新开始` 会先中断当前 turn，再清空该聊天绑定的
