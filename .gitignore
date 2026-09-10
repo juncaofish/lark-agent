@@ -26,7 +26,11 @@ data/
 logs/
 run/
 
+# User-generated memory
+memory/
+
 # Editors and operating systems
+.claude/
 .DS_Store
 .idea/
 .vscode/

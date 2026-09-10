@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from pydantic import SecretStr
@@ -150,6 +151,12 @@ async def test_executes_and_replies(tmp_path: Path) -> None:
 
     assert runner.calls == [("whoami",)]
     assert '{"ok":true}' in feishu.replies[0][1]
+    messages = repository.get_conversation_messages(
+        "ou_allowed",
+        datetime.now(UTC) - timedelta(minutes=1),
+        datetime.now(UTC) + timedelta(minutes=1),
+    )
+    assert [message["role"] for message in messages] == ["user"]
 
 
 async def test_high_risk_command_requires_same_sender_confirmation(tmp_path: Path) -> None:

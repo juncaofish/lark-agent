@@ -41,7 +41,7 @@ Codex 服务异常时，失败卡会展示原因分类、建议动作、可检�
 
 ## 首次安装
 
-完整步骤见[本机飞书 Agent Gateway 安装指南](docs/local-agent-setup.md)。首次安装需要先创建飞书应用并登录 `lark-cli` 和 Codex；项目初始化可通过一条命令完成：
+完整步骤见[本机飞书 Agent Gateway 安装指南](docs/local-agent-setup.md)。首次安装需要先创建飞书应用并登录 `lark-cli` 和 Codex；项目初始化默认使用阿里云 PyPI 镜像：
 
 ```bash
 git clone git@github.com:spxix/lark-codex-agent.git lark-cli-gateway
@@ -52,6 +52,21 @@ make check
 make start
 make status
 curl -fsS http://127.0.0.1:20020/readyz
+```
+
+安装两个 CLI 时建议使用 npm 国内镜像，且只对本次命令生效：
+
+```bash
+npm install -g @larksuite/cli @openai/codex \
+  --registry=https://registry.npmmirror.com
+```
+
+镜像暂时不可用时可回退官方源：
+
+```bash
+UV_DEFAULT_INDEX=https://pypi.org/simple make setup
+npm install -g @larksuite/cli @openai/codex \
+  --registry=https://registry.npmjs.org
 ```
 
 常用运维命令：
@@ -120,4 +135,21 @@ API 日志会记录：
 - `working_reaction_added`
 - `message_processed`
 
-worker 日志会记录 `event_forwarded`。使用 `make logs` 可同时查看 API 与 worker 日志。
+worker 日志会记录 `event_forwarded`。使用 `make logs` 可同时查看 API、worker 和 memory worker 日志。
+
+## Memory
+
+Gateway 会把成功处理的新会话记录到 SQLite。独立的 memory worker 每天按
+`Asia/Shanghai` 汇总前一天的对话，并写入 `memory/YYYY-MM-DD/index.md` 和多个 topic 文件；
+同一日期已经生成的总结不会重复调用模型。
+
+自然语言请求会先按发送者对已生成的 memory 使用 `jieba` 中文分词和 SQLite FTS5
+`bm25()` 排序检索，再将最多 5 条相关总结作为参考上下文交给 Codex。显式的 `lark ...`
+命令不经过 memory 检索。当前版本只处理
+功能启用后产生的新会话，不能自动补齐启用前的历史消息。
+
+```dotenv
+GATEWAY_MEMORY_DIR=memory
+GATEWAY_MEMORY_WORKER_INTERVAL_SECONDS=300
+GATEWAY_MEMORY_MAX_SOURCE_CHARS=50000
+```

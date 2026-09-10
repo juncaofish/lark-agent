@@ -21,6 +21,10 @@ if [[ ! -f run/worker.pid ]] || ! kill -0 "$(<run/worker.pid)" 2>/dev/null; then
   nohup "${session_command[@]}" uv run --no-sync python -m app.worker_main >logs/worker.log 2>&1 &
   echo $! >run/worker.pid
 fi
+if [[ ! -f run/memory.pid ]] || ! kill -0 "$(<run/memory.pid)" 2>/dev/null; then
+  nohup "${session_command[@]}" uv run --no-sync python -m app.memory_main >logs/memory.log 2>&1 &
+  echo $! >run/memory.pid
+fi
 if [[ "${GATEWAY_AUTO_UPDATE_ENABLED:-false}" == "true" ]] && \
   { [[ ! -f run/updater.pid ]] || ! kill -0 "$(<run/updater.pid)" 2>/dev/null; }; then
   nohup "${session_command[@]}" uv run --no-sync python -m app.updater_main >logs/updater.log 2>&1 &

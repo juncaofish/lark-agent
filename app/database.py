@@ -4,9 +4,64 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from secrets import token_urlsafe
 
+import jieba
+
+MEMORY_QUERY_STOP_WORDS = frozenset(
+    {
+        "一个",
+        "一下",
+        "之前",
+        "什么",
+        "可以",
+        "告诉",
+        "帮忙",
+        "帮我",
+        "怎么",
+        "我们",
+        "我想",
+        "所有",
+        "查看",
+        "看看",
+        "相关",
+        "知道",
+        "请问",
+        "这个",
+        "那个",
+    }
+)
+MAX_MEMORY_QUERY_TERMS = 16
+
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _tokenize(text: str) -> str:
+    return " ".join(
+        token.strip().lower()
+        for token in jieba.lcut_for_search(text)
+        if token.strip() and token.strip().isalnum()
+    )
+
+
+def _memory_match_query(text: str) -> str:
+    tokens = [
+        token.strip().lower()
+        for token in jieba.lcut_for_search(text)
+        if token.strip().isalnum()
+    ]
+    meaningful = list(
+        dict.fromkeys(
+            token
+            for token in tokens
+            if len(token) > 1 and token not in MEMORY_QUERY_STOP_WORDS
+        )
+    )
+    if not meaningful:
+        meaningful = list(
+            dict.fromkeys(token for token in tokens if token not in MEMORY_QUERY_STOP_WORDS)
+        )
+    return " OR ".join(f'"{token}"' for token in meaningful[:MAX_MEMORY_QUERY_TERMS])
 
 
 class Repository:
@@ -58,8 +113,71 @@ class Repository:
                     operator_id TEXT NOT NULL,
                     processed_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS conversation_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id TEXT NOT NULL,
+                    chat_id TEXT NOT NULL,
+                    sender_id TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS memory_documents (
+                    memory_date TEXT NOT NULL,
+                    sender_id TEXT NOT NULL,
+                    topic_slug TEXT NOT NULL DEFAULT 'daily',
+                    title TEXT NOT NULL DEFAULT '每日总结',
+                    path TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (memory_date, sender_id, topic_slug)
+                );
                 """
             )
+            columns = {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(memory_documents)")
+            }
+            if "topic_slug" not in columns:
+                connection.executescript(
+                    """
+                    ALTER TABLE memory_documents RENAME TO memory_documents_legacy;
+                    CREATE TABLE memory_documents (
+                        memory_date TEXT NOT NULL,
+                        sender_id TEXT NOT NULL,
+                        topic_slug TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (memory_date, sender_id, topic_slug)
+                    );
+                    INSERT INTO memory_documents
+                    (memory_date, sender_id, topic_slug, title, path, content, created_at)
+                    SELECT memory_date, sender_id, 'daily', '每日总结',
+                        memory_date || '.md', content, created_at
+                    FROM memory_documents_legacy;
+                    DROP TABLE memory_documents_legacy;
+                    """
+                )
+            connection.execute("DROP TABLE IF EXISTS memory_fts")
+            connection.execute(
+                """CREATE VIRTUAL TABLE memory_fts USING fts5(
+                    memory_date UNINDEXED,
+                    sender_id UNINDEXED,
+                    topic_slug UNINDEXED,
+                    title,
+                    content
+                )"""
+            )
+            connection.execute("DELETE FROM memory_fts")
+            for row in connection.execute(
+                "SELECT memory_date, sender_id, topic_slug, title, content FROM memory_documents"
+            ).fetchall():
+                connection.execute(
+                    """INSERT INTO memory_fts
+                    (memory_date, sender_id, topic_slug, title, content) VALUES (?, ?, ?, ?, ?)""",
+                    (row[0], row[1], row[2], _tokenize(str(row[3])), _tokenize(str(row[4]))),
+                )
 
     def claim_message(self, message_id: str, sender_id: str) -> bool:
         try:
@@ -123,6 +241,98 @@ class Repository:
                     _now().isoformat(),
                 ),
             )
+
+    def record_conversation_message(
+        self, message_id: str, chat_id: str, sender_id: str, role: str, content: str
+    ) -> None:
+        if not content.strip():
+            return
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO conversation_messages
+                (message_id, chat_id, sender_id, role, content, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)""",
+                (message_id, chat_id, sender_id, role, content.strip(), _now().isoformat()),
+            )
+
+    def get_conversation_messages(
+        self, sender_id: str, start: datetime, end: datetime
+    ) -> list[dict[str, str]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT chat_id, role, content, created_at
+                FROM conversation_messages
+                WHERE sender_id = ? AND created_at >= ? AND created_at < ?
+                ORDER BY created_at, id""",
+                (sender_id, start.isoformat(), end.isoformat()),
+            ).fetchall()
+        return [
+            {
+                "chat_id": str(row[0]),
+                "role": str(row[1]),
+                "content": str(row[2]),
+                "created_at": str(row[3]),
+            }
+            for row in rows
+        ]
+
+    def save_memory_document(
+        self,
+        memory_date: str,
+        sender_id: str,
+        topic_slug: str,
+        title: str,
+        path: str,
+        content: str,
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO memory_documents
+                (memory_date, sender_id, topic_slug, title, path, content, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(memory_date, sender_id, topic_slug) DO UPDATE SET
+                    title = excluded.title, path = excluded.path,
+                    content = excluded.content, created_at = excluded.created_at""",
+                (memory_date, sender_id, topic_slug, title, path, content, _now().isoformat()),
+            )
+            connection.execute(
+                "DELETE FROM memory_fts WHERE memory_date = ? AND sender_id = ? AND topic_slug = ?",
+                (memory_date, sender_id, topic_slug),
+            )
+            connection.execute(
+                """INSERT INTO memory_fts
+                (memory_date, sender_id, topic_slug, title, content) VALUES (?, ?, ?, ?, ?)""",
+                (memory_date, sender_id, topic_slug, _tokenize(title), _tokenize(content)),
+            )
+
+    def has_memory_documents(self, memory_date: str, sender_id: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM memory_documents WHERE memory_date = ? AND sender_id = ? LIMIT 1",
+                (memory_date, sender_id),
+            ).fetchone()
+        return row is not None
+
+    def search_memory_documents(
+        self, sender_id: str, query: str, limit: int = 5
+    ) -> list[tuple[str, str, str, str, str]]:
+        match_query = _memory_match_query(query)
+        if not match_query:
+            return []
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT memory_fts.memory_date, memory_fts.topic_slug,
+                memory_documents.title, memory_documents.path, memory_documents.content
+                FROM memory_fts
+                JOIN memory_documents USING (memory_date, sender_id, topic_slug)
+                WHERE memory_fts MATCH ? AND memory_fts.sender_id = ?
+                ORDER BY bm25(memory_fts) LIMIT ?""",
+                (match_query, sender_id, limit),
+            ).fetchall()
+        return [
+            (str(memory_date), str(topic_slug), str(title), str(path), str(content))
+            for memory_date, topic_slug, title, path, content in rows
+        ]
 
     def create_approval(
         self,

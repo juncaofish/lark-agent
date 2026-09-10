@@ -22,10 +22,19 @@
 - 可用的飞书开发者账号
 - 可使用 Codex 的 OpenAI 账号或 API Key
 
-安装两个 CLI：
+安装两个 CLI。国内网络优先使用 npm 镜像，`--registry` 只影响本次命令，不修改 npm
+全局配置：
 
 ```bash
-npm install -g @larksuite/cli @openai/codex
+npm install -g @larksuite/cli @openai/codex \
+  --registry=https://registry.npmmirror.com
+```
+
+镜像不可用时切回官方源：
+
+```bash
+npm install -g @larksuite/cli @openai/codex \
+  --registry=https://registry.npmjs.org
 ```
 
 确认命令可用：
@@ -116,7 +125,8 @@ codex login status
 
 ## 5. 初始化 Gateway
 
-克隆仓库并运行自动初始化：
+克隆仓库并运行自动初始化。`make setup` 在没有设置 `UV_DEFAULT_INDEX` 时默认使用阿里云
+PyPI 镜像：
 
 ```bash
 git clone git@github.com:spxix/lark-codex-agent.git lark-cli-gateway
@@ -124,10 +134,17 @@ cd lark-cli-gateway
 make setup
 ```
 
+需要切换到官方 PyPI 或其他兼容镜像时，可仅为本次命令覆盖：
+
+```bash
+UV_DEFAULT_INDEX=https://pypi.org/simple make setup
+```
+
 `make setup` 会：
 
 - 检查必需命令是否存在
 - 安装 Python 项目依赖
+- 默认从 `https://mirrors.aliyun.com/pypi/simple` 下载 Python 依赖
 - 从 `.env.example` 创建 `.env`
 - 自动生成随机 `GATEWAY_ADMIN_TOKEN`
 - 保留已经存在的 `.env`，不会覆盖现有配置
@@ -191,6 +208,20 @@ GATEWAY_AUTO_UPDATE_NOTIFY_USER=ou_your_open_id
 
 修改 `.env`、飞书 profile 或 Codex 登录态后，运行 `make restart`。完成或中断卡片上的“开始新会话”按钮可清除当前飞书会话对应的 Codex thread，不影响其他会话；文字“新会话”仍作为兜底入口。
 
+Gateway 还会启动 memory worker。它按上海时区每天汇总前一天的新会话，生成
+`memory/YYYY-MM-DD/index.md` 和按 topic 拆分的 Markdown 文件。如需调整目录、轮询间隔或
+单日输入上限，可在 `.env` 中设置：
+
+```dotenv
+GATEWAY_MEMORY_DIR=memory
+GATEWAY_MEMORY_WORKER_INTERVAL_SECONDS=300
+GATEWAY_MEMORY_MAX_SOURCE_CHARS=50000
+```
+
+旧版本的单文件 memory 会在数据库初始化时迁移为 `daily` topic；该 MVP 只记录启用后产生的
+新会话，不能自动补齐启用前的历史消息。memory 检索使用
+`jieba` 中文分词和 SQLite FTS5 BM25 排序，不需要额外的向量数据库。
+
 ## 8. 常见问题
 
 ### `make setup` 报缺少命令
@@ -198,10 +229,17 @@ GATEWAY_AUTO_UPDATE_NOTIFY_USER=ou_your_open_id
 根据报错安装缺失工具。`lark-cli` 和 `codex` 可通过以下命令安装：
 
 ```bash
-npm install -g @larksuite/cli @openai/codex
+npm install -g @larksuite/cli @openai/codex \
+  --registry=https://registry.npmmirror.com
 ```
 
 如果 npm 已安装但找不到 CLI，确认 npm 全局 bin 目录位于 `PATH` 中。
+
+依赖下载超时或镜像同步滞后时，切换 Python 包源后重试：
+
+```bash
+UV_DEFAULT_INDEX=https://pypi.org/simple make setup
+```
 
 ### `/readyz` 中 `codex_app_server` 为 `false`
 

@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     max_reply_chars: int = Field(default=3500, ge=500, le=10000)
     approval_ttl_seconds: int = Field(default=600, ge=60, le=3600)
     database_path: Path = Path("data/gateway.db")
+    memory_dir: Path = Path("memory")
+    memory_worker_interval_seconds: int = Field(default=300, ge=30, le=86400)
+    memory_max_source_chars: int = Field(default=50000, ge=5000, le=500000)
     worker_heartbeat_file: Path = Path("run/worker-heartbeat")
     worker_ready_file: Path = Path("run/worker-ready.json")
     auto_update_enabled: bool = False

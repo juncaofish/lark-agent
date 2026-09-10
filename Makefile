@@ -4,7 +4,7 @@ setup:
 	./scripts/setup.sh
 
 sync:
-	uv sync --all-groups
+	UV_DEFAULT_INDEX="$${UV_DEFAULT_INDEX:-https://mirrors.aliyun.com/pypi/simple}" uv sync --all-groups
 
 lint:
 	uv run --no-sync ruff check .
@@ -31,4 +31,4 @@ status:
 	./scripts/status.sh
 
 logs:
-	tail -n 100 -f logs/api.log logs/worker.log logs/updater.log
+	tail -n 100 -f logs/api.log logs/worker.log logs/memory.log logs/updater.log

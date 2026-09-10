@@ -14,7 +14,9 @@ if (( ${#missing[@]} > 0 )); then
   exit 1
 fi
 
-uv sync --all-groups
+python_package_index="${UV_DEFAULT_INDEX:-https://mirrors.aliyun.com/pypi/simple}"
+echo "using Python package index: $python_package_index"
+UV_DEFAULT_INDEX="$python_package_index" uv sync --all-groups
 
 if [[ ! -f .env ]]; then
   cp .env.example .env

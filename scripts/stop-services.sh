@@ -2,7 +2,7 @@
 set -euo pipefail
 
 pids=()
-for service in worker api; do
+for service in memory worker api; do
   pid_file="run/${service}.pid"
   if [[ -f "$pid_file" ]]; then
     pid="$(<"$pid_file")"
