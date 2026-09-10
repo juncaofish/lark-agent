@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import secrets
 from pathlib import Path
 
 from app.config import Settings
@@ -51,11 +52,35 @@ class GatewayService:
         self.runner = runner
         self.feishu = feishu
         self.codex = codex
+        self._pending_authorizations: dict[str, str] = {}
 
     async def handle_card_action(self, event: CardActionEvent) -> None:
         if event.operator_id not in self.settings.allowed_senders or event.action_tag != "button":
             return
         action = _parse_json(event.action_value)
+        if action.get("action") == "complete_authorization":
+            authorization_id = action.get("authorization_id")
+            if not isinstance(authorization_id, str):
+                return
+            device_code = self._pending_authorizations.pop(authorization_id, None)
+            if not device_code:
+                await self.feishu.update_card(
+                    event.message_id,
+                    build_result_card("授权请求已过期，请重新发送原请求。"),
+                )
+                return
+            result = await self.runner.run(("auth", "login", "--device-code", device_code))
+            if result.exit_code == 0:
+                await self.feishu.update_card(
+                    event.message_id,
+                    build_result_card("用户授权已完成，请重新发送刚才的请求。"),
+                )
+            else:
+                await self.feishu.update_card(
+                    event.message_id,
+                    build_result_card("授权尚未完成，请先在浏览器完成授权后再点击此按钮。"),
+                )
+            return
         if action.get("action") == "reset_codex_session":
             reset = await self.codex.reset(event.chat_id)
             await self.feishu.update_card(event.message_id, build_new_session_card())
@@ -317,12 +342,15 @@ class GatewayService:
             reactions = ("DONE", "PARTY")
         else:
             reactions = ("FACEPALM",)
+        authorization_url, authorization_id = await self._authorization_for_error(result.message)
         await self._finish_status(
             event.message_id,
             status_message_id,
             self._truncate(result.message),
             reactions=reactions,
             interrupted=interrupted,
+            authorization_url=authorization_url,
+            authorization_id=authorization_id,
         )
 
     async def _stream_status(
@@ -385,11 +413,17 @@ class GatewayService:
         text: str,
         reactions: tuple[str, ...],
         interrupted: bool = False,
+        authorization_url: str = "",
+        authorization_id: str = "",
     ) -> None:
         final_message_id = status_message_id
         if status_message_id:
             try:
-                card = build_interrupted_card(text) if interrupted else build_result_card(text)
+                card = (
+                    build_interrupted_card(text)
+                    if interrupted
+                    else build_result_card(text, authorization_url, authorization_id)
+                )
                 await self.feishu.update_card(status_message_id, card)
             except Exception:
                 logger.exception("failed to finalize status message_id=%s", status_message_id)
@@ -430,7 +464,39 @@ class GatewayService:
                 f"有效期：{self.settings.approval_ttl_seconds // 60} 分钟",
             )
             return
-        await self.feishu.reply_text(event.message_id, self._format_result(result))
+        error_text = self._format_result(result)
+        authorization_url, authorization_id = await self._authorization_for_error(result.stderr)
+        if authorization_url:
+            await self.feishu.reply_card(
+                event.message_id,
+                build_result_card(error_text, authorization_url, authorization_id),
+            )
+        else:
+            await self.feishu.reply_text(event.message_id, error_text)
+
+    async def _authorization_for_error(self, text: str) -> tuple[str, str]:
+        scopes = _missing_scopes(text)
+        if not scopes:
+            return "", ""
+        result = await self.runner.run(
+            ("auth", "login", "--scope", " ".join(scopes), "--no-wait", "--json")
+        )
+        if result.exit_code != 0:
+            logger.warning("failed to create user authorization link scopes=%s", scopes)
+            return "", ""
+        payload = _parse_json(result.stdout)
+        url = payload.get("verification_url")
+        device_code = payload.get("device_code")
+        if not (
+            isinstance(url, str)
+            and url.startswith("https://")
+            and isinstance(device_code, str)
+            and device_code
+        ):
+            return "", ""
+        authorization_id = secrets.token_urlsafe(12)
+        self._pending_authorizations[authorization_id] = device_code
+        return url, authorization_id
 
     def _with_identity(self, argv: tuple[str, ...]) -> tuple[str, ...]:
         if "--as" in argv or argv[0] in {"schema", "whoami"}:
@@ -473,6 +539,19 @@ def _cli_error(result: CommandResult) -> str:
         parts = [str(error.get(key)) for key in ("message", "hint") if error.get(key)]
         return "\n".join(dict.fromkeys(parts))
     return result.stderr[-2000:]
+
+
+def _missing_scopes(text: str) -> tuple[str, ...]:
+    payload = _parse_json(text)
+    error = payload.get("error", {}) if payload else {}
+    if isinstance(error, dict) and error.get("subtype") == "missing_scopes":
+        scopes = error.get("missing_scopes")
+        if isinstance(scopes, list):
+            return tuple(scope for scope in scopes if isinstance(scope, str) and scope)
+    if not any(marker in text.lower() for marker in ("permission", "scope", "权限", "无权限")):
+        return ()
+    scope_pattern = r"\b[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*\b"
+    return tuple(dict.fromkeys(re.findall(scope_pattern, text)))
 
 
 def _parse_json(raw: str) -> dict[str, object]:

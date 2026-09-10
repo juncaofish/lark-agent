@@ -93,6 +93,25 @@ def test_result_card_has_confirmed_new_session_button() -> None:
     assert button["confirm"]["title"]["content"] == "开始新会话？"
 
 
+def test_result_card_has_authorization_button() -> None:
+    card = build_result_card(
+        "缺少权限", "https://accounts.feishu.cn/authorize", "auth_123"
+    )
+
+    elements = card["body"]["elements"]  # type: ignore[index]
+    assert elements[-3]["element_id"] == "authorize_user"
+    assert elements[-2]["element_id"] == "complete_authorization"
+    assert elements[-2]["behaviors"] == [
+        {
+            "type": "callback",
+            "value": {"action": "complete_authorization", "authorization_id": "auth_123"},
+        }
+    ]
+    assert elements[-3]["behaviors"] == [
+        {"type": "open_url", "default_url": "https://accounts.feishu.cn/authorize"}
+    ]
+
+
 def test_new_session_card_has_no_action_button() -> None:
     card = build_new_session_card()
 

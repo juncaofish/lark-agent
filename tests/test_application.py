@@ -16,12 +16,15 @@ from app.services.status_card import (
 
 
 class FakeRunner:
-    def __init__(self, result: CommandResult):
+    def __init__(self, result: CommandResult, auth_result: CommandResult | None = None):
         self.result = result
+        self.auth_result = auth_result
         self.calls: list[tuple[str, ...]] = []
 
     async def run(self, argv: tuple[str, ...]) -> CommandResult:
         self.calls.append(tuple(argv))
+        if argv[:2] == ("auth", "login") and self.auth_result is not None:
+            return self.auth_result
         return self.result
 
 
@@ -158,6 +161,56 @@ async def test_high_risk_command_requires_same_sender_confirmation(tmp_path: Pat
 
     assert "尚未执行" in feishu.replies[0][1]
     assert "lark confirm" in feishu.replies[0][1]
+
+
+async def test_missing_scope_reply_card_has_authorization_link(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    error = json.dumps(
+        {
+            "ok": False,
+            "error": {
+                "type": "permission",
+                "subtype": "missing_scopes",
+                "missing_scopes": ["docx:document:create"],
+                "message": "missing user scope",
+            },
+        }
+    )
+    runner = FakeRunner(
+        CommandResult(("docs", "+create"), 1, "", error, 10),
+            CommandResult(
+                ("auth", "login"),
+                0,
+                json.dumps(
+                    {
+                        "verification_url": "https://accounts.feishu.cn/authorize",
+                        "device_code": "device-code",
+                    }
+                ),
+            "",
+            10,
+        ),
+    )
+    feishu = FakeFeishu()
+    service = GatewayService(config, repository, runner, feishu, FakeCodex())  # type: ignore[arg-type]
+
+    await service.handle_message(event("lark docs +create"))
+
+    assert feishu.replies == []
+    card = feishu.card_replies[0][1]
+    elements = card["body"]["elements"]  # type: ignore[index]
+    assert elements[-3]["element_id"] == "authorize_user"
+    assert elements[-2]["element_id"] == "complete_authorization"
+    assert runner.calls[-1] == (
+        "auth",
+        "login",
+        "--scope",
+        "docx:document:create",
+        "--no-wait",
+        "--json",
+    )
 
 
 async def test_unauthorized_sender_is_ignored(tmp_path: Path) -> None:
@@ -344,6 +397,36 @@ async def test_failed_agent_reply_uses_facepalm_reaction(tmp_path: Path) -> None
     assert ("card_1", "FACEPALM") in feishu.reactions_added
     assert ("card_1", "DONE") not in feishu.reactions_added
     assert ("card_1", "PARTY") not in feishu.reactions_added
+
+
+async def test_agent_permission_failure_adds_authorization_button(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    runner = FakeRunner(
+        CommandResult((), 0, "", "", 1),
+        CommandResult(
+            ("auth", "login"),
+            0,
+            json.dumps(
+                {
+                    "verification_url": "https://accounts.feishu.cn/authorize",
+                    "device_code": "device-code",
+                }
+            ),
+            "",
+            10,
+        ),
+    )
+    feishu = FakeFeishu()
+    codex = FakeCodex(AgentResult("failed", "缺少 task:task:write 权限", exit_code=1))
+    service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
+
+    await service.handle_message(event("帮我创建一个待办"))
+
+    elements = feishu.card_updates[-1][1]["body"]["elements"]  # type: ignore[index]
+    assert elements[-3]["element_id"] == "authorize_user"
+    assert elements[-2]["element_id"] == "complete_authorization"
 
 
 async def test_authorized_stop_card_action_interrupts_matching_request(tmp_path: Path) -> None:

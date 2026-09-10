@@ -47,7 +47,9 @@ def build_progress_card(
     return card
 
 
-def build_result_card(text: str) -> dict[str, object]:
+def build_result_card(
+    text: str, authorization_url: str = "", authorization_id: str = ""
+) -> dict[str, object]:
     card = _card(
         title="Buddy 回复",
         tag="已完成",
@@ -57,6 +59,36 @@ def build_result_card(text: str) -> dict[str, object]:
         focus=None,
         details=_safe_markdown(text),
     )
+    if authorization_url:
+        card["body"]["elements"].append(  # type: ignore[index]
+            {
+                "tag": "button",
+                "element_id": "authorize_user",
+                "text": {"tag": "plain_text", "content": "开通权限"},
+                "type": "primary_filled",
+                "width": "fill",
+                "behaviors": [{"type": "open_url", "default_url": authorization_url}],
+            }
+        )
+        if authorization_id:
+            card["body"]["elements"].append(  # type: ignore[index]
+                {
+                    "tag": "button",
+                    "element_id": "complete_authorization",
+                    "text": {"tag": "plain_text", "content": "我已完成授权"},
+                    "type": "default",
+                    "width": "fill",
+                    "behaviors": [
+                        {
+                            "type": "callback",
+                            "value": {
+                                "action": "complete_authorization",
+                                "authorization_id": authorization_id,
+                            },
+                        }
+                    ],
+                }
+            )
     _append_new_session_button(card)
     return card
 
