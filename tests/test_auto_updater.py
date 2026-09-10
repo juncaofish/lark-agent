@@ -132,3 +132,26 @@ async def test_pending_success_notification_is_retried_without_restart(
     restart.assert_not_awaited()
     assert len(feishu.messages) == 1
     assert updater._read_state()["last_notified"] == "b" * 40
+
+
+async def test_already_checked_out_update_reports_last_success_as_previous(
+    tmp_path, monkeypatch
+) -> None:
+    updater = AutoUpdater(settings(tmp_path))
+    updater._write_state({"last_success": "a" * 40})
+    feishu = FakeFeishu()
+    updater.feishu = feishu  # type: ignore[assignment]
+    monkeypatch.setattr(
+        updater,
+        "_git_output",
+        AsyncMock(side_effect=["b" * 40, "b" * 40, ""]),
+    )
+    monkeypatch.setattr(updater, "_run_checked", AsyncMock())
+    monkeypatch.setattr(
+        updater, "_run", AsyncMock(return_value=ProcessResult(0, "", ""))
+    )
+    monkeypatch.setattr(updater, "_validate_target", AsyncMock())
+    monkeypatch.setattr(updater, "_apply_and_restart", AsyncMock())
+
+    assert await updater.check_once() is True
+    assert "aaaaaaa -> bbbbbbb" in feishu.messages[0][1]

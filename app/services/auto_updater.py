@@ -84,7 +84,7 @@ class AutoUpdater:
             await self._notify_failure(current, locals().get("target", "unknown"), exc)
             return False
 
-        state = {"last_success": target, "previous": current}
+        state = {"last_success": target, "previous": last_success}
         self._write_state(state)
         self._last_failure = ""
         await self._notify_pending_success(state, target)
