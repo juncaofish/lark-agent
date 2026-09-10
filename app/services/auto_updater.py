@@ -81,6 +81,12 @@ class AutoUpdater:
                 "git", "merge-base", "--is-ancestor", current, target
             )
             if ancestor.exit_code != 0:
+                local_ahead = await self._run(
+                    "git", "merge-base", "--is-ancestor", target, current
+                )
+                if local_ahead.exit_code == 0:
+                    logger.info("local revision is ahead of %s; waiting", self.target_ref)
+                    return False
                 raise UpdateError("fast-forward", "远端分支无法 fast-forward，已拒绝更新")
             await self._validate_target(target)
             await self._apply_and_restart(target)

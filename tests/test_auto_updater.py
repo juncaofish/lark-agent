@@ -112,6 +112,34 @@ async def test_dirty_workspace_blocks_update_and_deduplicates_failure(
     assert "运行目录存在未提交修改" in feishu.messages[0][1]
 
 
+async def test_local_commit_ahead_of_remote_waits_without_failure(
+    tmp_path, monkeypatch
+) -> None:
+    updater = AutoUpdater(settings(tmp_path))
+    updater._write_state({"last_success": "a" * 40})
+    feishu = FakeFeishu()
+    updater.feishu = feishu  # type: ignore[assignment]
+    monkeypatch.setattr(
+        updater,
+        "_git_output",
+        AsyncMock(side_effect=["b" * 40, "a" * 40, ""]),
+    )
+    monkeypatch.setattr(updater, "_run_checked", AsyncMock())
+    monkeypatch.setattr(
+        updater,
+        "_run",
+        AsyncMock(
+            side_effect=[
+                ProcessResult(1, "", ""),
+                ProcessResult(0, "", ""),
+            ]
+        ),
+    )
+
+    assert await updater.check_once() is False
+    assert feishu.messages == []
+
+
 async def test_pending_success_notification_is_retried_without_restart(
     tmp_path, monkeypatch
 ) -> None:
