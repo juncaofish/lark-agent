@@ -92,7 +92,7 @@ class AutoUpdater:
         self._write_state(state)
         self._last_failure = ""
         await self._notify_pending_success(state, target)
-        logger.info("auto update completed old=%s new=%s", current, target)
+        logger.info("auto update completed old=%s new=%s", last_success, target)
         return True
 
     async def _notify_pending_success(self, state: dict[str, str], current: str) -> None:
