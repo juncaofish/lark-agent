@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import os
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,7 +48,9 @@ class AutoUpdater:
         )
         while True:
             try:
-                await self.check_once()
+                if await self.check_once():
+                    logger.info("reloading auto updater after successful deployment")
+                    os.execv(sys.executable, [sys.executable, "-m", "app.updater_main"])
             except asyncio.CancelledError:
                 raise
             except Exception:
