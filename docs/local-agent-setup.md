@@ -208,7 +208,7 @@ lark-cli whoami --profile "$LARK_GATEWAY_PROFILE"
 tail -n 100 logs/worker.log
 ```
 
-检查 profile、机器人能力、`im.message.receive_v1` 订阅、卡片回调配置、已发布的应用版本，以及发送者 Open ID 是否在 `GATEWAY_ALLOWED_SENDERS` 中。
+检查 profile、机器人能力、`im.message.receive_v1` 和 `application.bot.menu_v6` 订阅、卡片回调配置、已发布的应用版本，以及发送者 Open ID 是否在 `GATEWAY_ALLOWED_SENDERS` 中。
 
 ### 飞书接口提示权限不足
 
@@ -225,6 +225,8 @@ lark-cli auth login --profile "$LARK_GATEWAY_PROFILE" --scope "<missing_scope>"
 ```dotenv
 GATEWAY_PORT=20021
 GATEWAY_INTERNAL_EVENTS_URL=http://127.0.0.1:20021/internal/events
+GATEWAY_INTERNAL_CARD_ACTIONS_URL=http://127.0.0.1:20021/internal/card-actions
+GATEWAY_INTERNAL_MENU_ACTIONS_URL=http://127.0.0.1:20021/internal/menu-actions
 ```
 
 然后运行 `make restart`，并用新端口访问 `/readyz`。

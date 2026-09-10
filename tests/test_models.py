@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from app.models import CardActionEvent
+from app.models import CardActionEvent, MenuEvent
 
 
 def test_parses_card_action_event() -> None:
@@ -34,3 +34,12 @@ def test_rejects_incomplete_card_action_event() -> None:
                 "action_tag": "button",
             }
         )
+
+
+def test_parses_menu_event() -> None:
+    event = MenuEvent.from_dict(
+        {"event_id": "evt_menu", "event_key": "pause_session", "operator_id": "ou_1"}
+    )
+
+    assert event.event_key == "pause_session"
+    assert event.operator_id == "ou_1"

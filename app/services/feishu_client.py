@@ -33,6 +33,28 @@ class FeishuClient:
             raise RuntimeError("lark-cli reply response is missing message_id")
         return reply_id
 
+    async def send_text_to_user(self, user_id: str, text: str, event_id: str) -> str:
+        key = sha256(f"{event_id}:{user_id}:{text}".encode()).hexdigest()[:32]
+        result = await self.runner.run(
+            (
+                "im",
+                "+messages-send",
+                "--user-id",
+                user_id,
+                "--text",
+                text,
+                "--as",
+                "bot",
+                "--idempotency-key",
+                key,
+            )
+        )
+        payload = _success_payload(result.exit_code, result.stdout, result.stderr)
+        chat_id = payload.get("chat_id")
+        if not isinstance(chat_id, str) or not chat_id:
+            raise RuntimeError("lark-cli send response is missing chat_id")
+        return chat_id
+
     async def reply_card(self, message_id: str, card: dict[str, object]) -> str:
         content = json.dumps(card, ensure_ascii=False, separators=(",", ":"))
         key = sha256(f"{message_id}:{content}".encode()).hexdigest()[:32]

@@ -5,7 +5,7 @@ from pydantic import SecretStr
 
 from app.config import Settings
 from app.database import Repository
-from app.models import AgentResult, CardActionEvent, CommandResult, MessageEvent
+from app.models import AgentResult, CardActionEvent, CommandResult, MenuEvent, MessageEvent
 from app.services.application import GatewayService
 from app.services.status_card import (
     build_interrupted_card,
@@ -36,6 +36,7 @@ class FakeFeishu:
         self.card_replies: list[tuple[str, dict[str, object]]] = []
         self.card_updates: list[tuple[str, dict[str, object]]] = []
         self.image_downloads: list[tuple[str, str]] = []
+        self.sent_to_users: list[tuple[str, str, str]] = []
         self.fail_edit = fail_edit
         self.image_dir = image_dir
 
@@ -66,6 +67,10 @@ class FakeFeishu:
         image_path = self.image_dir / f"{image_key}.png"
         image_path.write_bytes(b"image")
         return image_path
+
+    async def send_text_to_user(self, user_id: str, text: str, event_id: str) -> str:
+        self.sent_to_users.append((user_id, text, event_id))
+        return "oc_1"
 
 
 class FakeCodex:
@@ -100,6 +105,14 @@ class FakeCodex:
     async def reset(self, chat_id: str) -> bool:
         self.resets.append(chat_id)
         return True
+
+
+class FakeRestarter:
+    def __init__(self):
+        self.calls: list[tuple[str, str]] = []
+
+    async def restart(self, user_id: str, event_id: str) -> None:
+        self.calls.append((user_id, event_id))
 
 
 def settings(tmp_path: Path) -> Settings:
@@ -553,3 +566,124 @@ async def test_interrupted_agent_uses_interrupted_card_without_reaction(
 
     assert feishu.card_updates[-1] == ("card_1", build_interrupted_card())
     assert all(message_id != "card_1" for message_id, _ in feishu.reactions_added)
+
+
+async def test_pause_session_menu_interrupts_current_p2p_turn(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    repository.save_user_chat("ou_allowed", "oc_1")
+    feishu = FakeFeishu()
+    codex = FakeCodex()
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        codex,  # type: ignore[arg-type]
+        FakeRestarter(),  # type: ignore[arg-type]
+    )
+
+    await service.handle_menu_action(MenuEvent("evt_pause", "pause_session", "ou_allowed"))
+
+    assert codex.interrupts == [("oc_1", "")]
+    assert feishu.sent_to_users == [
+        ("ou_allowed", "正在暂停当前任务。", "evt_pause")
+    ]
+
+
+async def test_new_session_menu_resets_context_and_is_deduplicated(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    repository.save_user_chat("ou_allowed", "oc_1")
+    feishu = FakeFeishu()
+    codex = FakeCodex()
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        codex,  # type: ignore[arg-type]
+        FakeRestarter(),  # type: ignore[arg-type]
+    )
+    menu_event = MenuEvent("evt_new", "new_session", "ou_allowed")
+
+    await service.handle_menu_action(menu_event)
+    await service.handle_menu_action(menu_event)
+
+    assert codex.resets == ["oc_1"]
+    assert feishu.sent_to_users == [
+        ("ou_allowed", "已新建会话，下一条消息将使用全新上下文。", "evt_new")
+    ]
+
+
+async def test_menu_resolves_existing_p2p_chat_after_upgrade(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    codex = FakeCodex()
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        codex,  # type: ignore[arg-type]
+        FakeRestarter(),  # type: ignore[arg-type]
+    )
+
+    await service.handle_menu_action(MenuEvent("evt_new", "new_session", "ou_allowed"))
+
+    assert codex.resets == ["oc_1"]
+    assert repository.get_user_chat("ou_allowed") == "oc_1"
+    assert feishu.sent_to_users == [
+        ("ou_allowed", "正在新建会话。", "evt_new:resolve"),
+        ("ou_allowed", "已新建会话，下一条消息将使用全新上下文。", "evt_new"),
+    ]
+
+
+async def test_restart_menu_schedules_restart_after_notification(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    restarter = FakeRestarter()
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        FakeCodex(),  # type: ignore[arg-type]
+        restarter,  # type: ignore[arg-type]
+    )
+
+    await service.handle_menu_action(
+        MenuEvent("evt_restart", "restart_service", "ou_allowed")
+    )
+
+    assert feishu.sent_to_users == [
+        ("ou_allowed", "Gateway 正在重启，请稍候。", "evt_restart")
+    ]
+    assert restarter.calls == [("ou_allowed", "evt_restart")]
+
+
+async def test_unauthorized_menu_action_is_ignored(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    restarter = FakeRestarter()
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        FakeCodex(),  # type: ignore[arg-type]
+        restarter,  # type: ignore[arg-type]
+    )
+
+    await service.handle_menu_action(MenuEvent("evt_bad", "restart_service", "ou_other"))
+
+    assert feishu.sent_to_users == []
+    assert restarter.calls == []

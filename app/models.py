@@ -58,6 +58,21 @@ class CardActionEvent:
 
 
 @dataclass(frozen=True)
+class MenuEvent:
+    event_id: str
+    event_key: str
+    operator_id: str
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "MenuEvent":
+        required = ("event_id", "event_key", "operator_id")
+        missing = [key for key in required if not isinstance(payload.get(key), str)]
+        if missing:
+            raise ValueError(f"invalid menu event fields: {', '.join(missing)}")
+        return cls(**{key: payload[key] for key in required})
+
+
+@dataclass(frozen=True)
 class CommandResult:
     argv: tuple[str, ...]
     exit_code: int

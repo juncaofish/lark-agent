@@ -7,6 +7,7 @@ from app.services.codex_agent import CodexAgent
 from app.services.codex_app_server import CodexAppServer
 from app.services.command_runner import CommandRunner
 from app.services.feishu_client import FeishuClient
+from app.services.gateway_restarter import GatewayRestarter
 
 
 @lru_cache
@@ -48,4 +49,5 @@ def get_service() -> GatewayService:
         runner,
         FeishuClient(runner),
         get_codex_agent(),
+        GatewayRestarter(settings.lark_profile),
     )

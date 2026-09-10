@@ -7,11 +7,12 @@ from pathlib import Path
 
 from app.config import Settings
 from app.database import Repository
-from app.models import CardActionEvent, CommandResult, MessageEvent
+from app.models import CardActionEvent, CommandResult, MenuEvent, MessageEvent
 from app.services.codex_agent import CodexAgent
 from app.services.command_policy import PolicyError, parse_input, validate_argv
 from app.services.command_runner import CommandRunner
 from app.services.feishu_client import FeishuClient
+from app.services.gateway_restarter import GatewayRestarter
 from app.services.status_card import (
     build_interrupted_card,
     build_new_session_card,
@@ -46,13 +47,65 @@ class GatewayService:
         runner: CommandRunner,
         feishu: FeishuClient,
         codex: CodexAgent,
+        restarter: GatewayRestarter | None = None,
     ):
         self.settings = settings
         self.repository = repository
         self.runner = runner
         self.feishu = feishu
         self.codex = codex
+        self.restarter = restarter or GatewayRestarter(settings.lark_profile)
         self._pending_authorizations: dict[str, str] = {}
+
+    async def handle_menu_action(self, event: MenuEvent) -> None:
+        if event.operator_id not in self.settings.allowed_senders:
+            logger.warning("ignored unauthorized menu operator=%s", event.operator_id)
+            return
+        if event.event_key not in {"pause_session", "new_session", "restart_service"}:
+            return
+        if not await asyncio.to_thread(
+            self.repository.claim_menu_event, event.event_id, event.operator_id
+        ):
+            return
+        if event.event_key == "restart_service":
+            await self.feishu.send_text_to_user(
+                event.operator_id, "Gateway 正在重启，请稍候。", event.event_id
+            )
+            await self.restarter.restart(event.operator_id, event.event_id)
+            logger.info("gateway_restart_requested event_id=%s", event.event_id)
+            return
+
+        chat_id = await asyncio.to_thread(self.repository.get_user_chat, event.operator_id)
+        if not chat_id:
+            pending_message = (
+                "正在暂停当前任务。"
+                if event.event_key == "pause_session"
+                else "正在新建会话。"
+            )
+            chat_id = await self.feishu.send_text_to_user(
+                event.operator_id, pending_message, f"{event.event_id}:resolve"
+            )
+            await asyncio.to_thread(
+                self.repository.save_user_chat, event.operator_id, chat_id
+            )
+        if event.event_key == "pause_session":
+            interrupted = await self.codex.interrupt(chat_id)
+            message = "正在暂停当前任务。" if interrupted else "当前没有正在执行的任务。"
+        else:
+            await self.codex.reset(chat_id)
+            message = "已新建会话，下一条消息将使用全新上下文。"
+        resolved_chat_id = await self.feishu.send_text_to_user(
+            event.operator_id, message, event.event_id
+        )
+        await asyncio.to_thread(
+            self.repository.save_user_chat, event.operator_id, resolved_chat_id
+        )
+        logger.info(
+            "menu_action_processed event_id=%s event_key=%s operator_id=%s",
+            event.event_id,
+            event.event_key,
+            event.operator_id,
+        )
 
     async def handle_card_action(self, event: CardActionEvent) -> None:
         if event.operator_id not in self.settings.allowed_senders or event.action_tag != "button":
@@ -113,6 +166,10 @@ class GatewayService:
         if event.sender_id not in self.settings.allowed_senders:
             logger.warning("ignored unauthorized sender=%s", event.sender_id)
             return
+        if event.chat_type == "p2p":
+            await asyncio.to_thread(
+                self.repository.save_user_chat, event.sender_id, event.chat_id
+            )
         if event.message_type in {"image", "post"}:
             if self._requires_prefix(event):
                 return

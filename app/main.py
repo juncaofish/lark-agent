@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, status
 
 from app.config import Settings, get_settings
 from app.container import get_codex_agent, get_repository, get_service
-from app.models import CardActionEvent, MessageEvent
+from app.models import CardActionEvent, MenuEvent, MessageEvent
 from app.services.application import GatewayService
 from app.services.codex_agent import CodexAgent
 
@@ -121,6 +121,26 @@ async def receive_card_action(
     return {"status": "accepted", "event_id": event.event_id}
 
 
+@app.post(
+    "/internal/menu-actions",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_admin)],
+)
+async def receive_menu_action(
+    payload: dict[str, object], service: ServiceDependency
+) -> dict[str, str]:
+    try:
+        event = MenuEvent.from_dict(payload)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    task = asyncio.create_task(_process_menu_action(event, service))
+    _processing_tasks.add(task)
+    task.add_done_callback(_processing_tasks.discard)
+    return {"status": "accepted", "event_id": event.event_id}
+
+
 async def _process_event(event: MessageEvent, service: GatewayService) -> None:
     started = asyncio.get_running_loop().time()
     try:
@@ -142,3 +162,10 @@ async def _process_card_action(
         await service.handle_card_action(event)
     except Exception:
         logger.exception("card_action_processing_failed event_id=%s", event.event_id)
+
+
+async def _process_menu_action(event: MenuEvent, service: GatewayService) -> None:
+    try:
+        await service.handle_menu_action(event)
+    except Exception:
+        logger.exception("menu_action_processing_failed event_id=%s", event.event_id)

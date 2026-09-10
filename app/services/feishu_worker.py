@@ -11,12 +11,13 @@ from typing import Any
 import httpx
 
 from app.config import Settings
-from app.models import CardActionEvent, MessageEvent
+from app.models import CardActionEvent, MenuEvent, MessageEvent
 
 logger = logging.getLogger(__name__)
 EVENT_ROUTES = (
     ("im.message.receive_v1", "internal_events_url", MessageEvent.from_dict),
     ("card.action.trigger", "internal_card_actions_url", CardActionEvent.from_dict),
+    ("application.bot.menu_v6", "internal_menu_actions_url", MenuEvent.from_dict),
 )
 
 
@@ -45,7 +46,7 @@ class FeishuWorker:
         self,
         event_key: str,
         url_attr: str,
-        parser: Callable[[dict[str, Any]], MessageEvent | CardActionEvent],
+        parser: Callable[[dict[str, Any]], MessageEvent | CardActionEvent | MenuEvent],
     ) -> None:
         backoff = 1
         while not self._stopping:
@@ -65,7 +66,7 @@ class FeishuWorker:
         self,
         event_key: str,
         url_attr: str,
-        parser: Callable[[dict[str, Any]], MessageEvent | CardActionEvent],
+        parser: Callable[[dict[str, Any]], MessageEvent | CardActionEvent | MenuEvent],
     ) -> int:
         env = os.environ.copy()
         env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
@@ -141,7 +142,7 @@ class FeishuWorker:
                 logger.info("lark-event: %s", line)
 
     async def _handle(
-        self, event: MessageEvent | CardActionEvent, url: str
+        self, event: MessageEvent | CardActionEvent | MenuEvent, url: str
     ) -> None:
         assert self._http is not None
         for attempt in range(3):
@@ -161,7 +162,7 @@ class FeishuWorker:
                 await asyncio.sleep(0.5 * (attempt + 1))
 
     @staticmethod
-    def _event_id(event: MessageEvent | CardActionEvent) -> str:
+    def _event_id(event: MessageEvent | CardActionEvent | MenuEvent) -> str:
         return event.message_id if isinstance(event, MessageEvent) else event.event_id
 
     async def _heartbeat_loop(self, process: asyncio.subprocess.Process) -> None:

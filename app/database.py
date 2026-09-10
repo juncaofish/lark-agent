@@ -48,6 +48,16 @@ class Repository:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS user_chats (
+                    user_id TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS processed_menu_events (
+                    event_id TEXT PRIMARY KEY,
+                    operator_id TEXT NOT NULL,
+                    processed_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -61,6 +71,35 @@ class Repository:
             return True
         except sqlite3.IntegrityError:
             return False
+
+    def claim_menu_event(self, event_id: str, operator_id: str) -> bool:
+        try:
+            with self._connect() as connection:
+                connection.execute(
+                    "INSERT INTO processed_menu_events VALUES (?, ?, ?)",
+                    (event_id, operator_id, _now().isoformat()),
+                )
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def save_user_chat(self, user_id: str, chat_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO user_chats (user_id, chat_id, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    chat_id = excluded.chat_id,
+                    updated_at = excluded.updated_at""",
+                (user_id, chat_id, _now().isoformat()),
+            )
+
+    def get_user_chat(self, user_id: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT chat_id FROM user_chats WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        return str(row[0]) if row else None
 
     def record_execution(
         self,

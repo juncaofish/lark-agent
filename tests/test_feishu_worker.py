@@ -1,4 +1,4 @@
-from app.models import CardActionEvent, MessageEvent
+from app.models import CardActionEvent, MenuEvent, MessageEvent
 from app.services.feishu_worker import EVENT_ROUTES
 
 
@@ -10,4 +10,7 @@ def test_worker_consumes_message_and_card_action_events() -> None:
     )
     assert routes[("card.action.trigger", "internal_card_actions_url")].__func__ is (
         CardActionEvent.from_dict.__func__
+    )
+    assert routes[("application.bot.menu_v6", "internal_menu_actions_url")].__func__ is (
+        MenuEvent.from_dict.__func__
     )

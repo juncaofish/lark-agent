@@ -68,7 +68,9 @@ make stop
 
 - 当前 `lark-cli` profile 的应用已开启机器人能力。
 - 事件订阅使用长连接，同时订阅 `im.message.receive_v1` 和
-  `card.action.trigger`。施工卡片上的“停止”按钮会中断对应的 Codex turn。
+  `card.action.trigger`、`application.bot.menu_v6`。施工卡片上的“停止”按钮会中断对应的 Codex turn。
+- 机器人菜单的 `pause_session`、`new_session`、`restart_service` 分别暂停当前任务、
+  新建 Buddy 会话和重启 Gateway；重启就绪后机器人会主动通知点击者。
 - 发送 `新会话`、`重启会话` 或 `重新开始` 会先中断当前 turn，再清空该聊天绑定的
   Codex thread；无需删除飞书聊天记录。
 - 完成或中断后的卡片提供“开始新会话”按钮，确认后原地清空上下文并显示新会话已就绪。
@@ -82,6 +84,7 @@ make stop
 - `GET /readyz`：CLI、SQLite、worker 和 Codex app-server 就绪。
 - `GET /admin/stats`：需 `Authorization: Bearer <GATEWAY_ADMIN_TOKEN>`。
 - `POST /internal/events`：worker 使用的本机事件入口，需相同 Bearer token。
+- `POST /internal/menu-actions`：worker 使用的菜单事件入口，需相同 Bearer token。
 
 业务命令只从飞书 worker 进入，HTTP API 不暴露远程命令执行接口。
 
