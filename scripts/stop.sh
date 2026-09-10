@@ -1,31 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-pids=()
-for service in worker api; do
-  pid_file="run/${service}.pid"
-  if [[ -f "$pid_file" ]]; then
-    pid="$(<"$pid_file")"
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -- "-$pid" 2>/dev/null || kill "$pid"
-      pids+=("$pid")
-    fi
-    rm -f "$pid_file"
-  fi
-done
+./scripts/stop-services.sh
 
-for pid in "${pids[@]}"; do
-  for _ in $(seq 1 100); do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      break
+if [[ -f run/updater.pid ]]; then
+  updater_pid="$(<run/updater.pid)"
+  if kill -0 "$updater_pid" 2>/dev/null; then
+    kill -- "-$updater_pid" 2>/dev/null || kill "$updater_pid"
+    for _ in $(seq 1 100); do
+      if ! kill -0 "$updater_pid" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+    if kill -0 "$updater_pid" 2>/dev/null; then
+      echo "updater process $updater_pid did not stop within 10 seconds" >&2
+      exit 1
     fi
-    sleep 0.1
-  done
-  if kill -0 "$pid" 2>/dev/null; then
-    echo "gateway process $pid did not stop within 10 seconds" >&2
-    exit 1
   fi
-done
-
-rm -f run/worker-ready.json run/worker-heartbeat
+  rm -f run/updater.pid
+fi
 echo "gateway stopped"

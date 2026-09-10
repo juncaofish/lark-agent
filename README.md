@@ -62,6 +62,26 @@ make restart
 make stop
 ```
 
+## 自动更新
+
+启用后，独立 updater 进程会定时检查固定的远端分支。新提交必须是当前版本的
+fast-forward 后继，并会先在临时 Git worktree 中执行依赖同步、lint 和完整测试；全部通过
+后才更新运行目录、重启 API/worker、等待 `/readyz`，然后由机器人私聊通知结果。本地存在
+未提交改动、分支分叉或验证失败时不会覆盖或重启，并且同一失败只通知一次。
+
+```dotenv
+GATEWAY_AUTO_UPDATE_ENABLED=true
+GATEWAY_AUTO_UPDATE_REMOTE=origin
+GATEWAY_AUTO_UPDATE_BRANCH=main
+GATEWAY_AUTO_UPDATE_INTERVAL_SECONDS=60
+# 多个 allowed sender 时必填；只有一个时默认通知该用户。
+GATEWAY_AUTO_UPDATE_NOTIFY_USER=ou_your_open_id
+```
+
+修改配置后执行 `make restart`。可用 `make status` 查看 updater，用
+`tail -f logs/updater.log` 查看更新日志。`make stop` 会停止 updater；自动部署过程只重启
+API 和 worker，不会中断 updater 自身。
+
 开发模式可运行 `make dev`。FastAPI 文档位于 `http://127.0.0.1:20020/docs`。
 
 ## 飞书后台要求

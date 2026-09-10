@@ -31,4 +31,4 @@ status:
 	./scripts/status.sh
 
 logs:
-	tail -n 100 -f logs/api.log logs/worker.log
+	tail -n 100 -f logs/api.log logs/worker.log logs/updater.log

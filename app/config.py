@@ -1,3 +1,4 @@
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -53,6 +54,12 @@ class Settings(BaseSettings):
     database_path: Path = Path("data/gateway.db")
     worker_heartbeat_file: Path = Path("run/worker-heartbeat")
     worker_ready_file: Path = Path("run/worker-ready.json")
+    auto_update_enabled: bool = False
+    auto_update_remote: str = "origin"
+    auto_update_branch: str = "main"
+    auto_update_interval_seconds: int = Field(default=60, ge=15, le=3600)
+    auto_update_notify_user: str = ""
+    auto_update_state_file: Path = Path("run/auto-update-state.json")
     log_level: str = "INFO"
     port: int = Field(default=20020, ge=1, le=65535)
 
@@ -85,6 +92,18 @@ class Settings(BaseSettings):
             raise ValueError("must be user or bot")
         return value
 
+    @field_validator("auto_update_remote", "auto_update_branch")
+    @classmethod
+    def validate_git_ref_part(cls, value: str) -> str:
+        if (
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", value)
+            or ".." in value
+            or "//" in value
+            or value.endswith(("/", ".lock"))
+        ):
+            raise ValueError("must be a valid git remote or branch name")
+        return value
+
     @field_validator("codex_reasoning_effort")
     @classmethod
     def validate_reasoning_effort(cls, value: str) -> str:
@@ -115,6 +134,15 @@ class Settings(BaseSettings):
 
     def get_admin_token(self) -> str:
         return self.admin_token.get_secret_value()
+
+    def get_auto_update_notify_user(self) -> str:
+        if self.auto_update_notify_user:
+            return self.auto_update_notify_user
+        if len(self.allowed_senders) == 1:
+            return next(iter(self.allowed_senders))
+        raise ValueError(
+            "GATEWAY_AUTO_UPDATE_NOTIFY_USER is required when multiple senders are allowed"
+        )
 
 
 @lru_cache

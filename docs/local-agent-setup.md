@@ -175,6 +175,20 @@ make stop     # 停止服务
 make dev      # 前台开发模式，代码变更后自动重载
 ```
 
+需要随 `origin/main` 的新提交自动更新时，在 `.env` 中启用：
+
+```dotenv
+GATEWAY_AUTO_UPDATE_ENABLED=true
+GATEWAY_AUTO_UPDATE_REMOTE=origin
+GATEWAY_AUTO_UPDATE_BRANCH=main
+GATEWAY_AUTO_UPDATE_INTERVAL_SECONDS=60
+GATEWAY_AUTO_UPDATE_NOTIFY_USER=ou_your_open_id
+```
+
+如果 `GATEWAY_ALLOWED_SENDERS` 只有一个用户，通知用户可留空。更新器只接受 fast-forward，
+并在临时 worktree 通过依赖同步、lint 和测试后才部署。运行日志位于
+`logs/updater.log`。
+
 修改 `.env`、飞书 profile 或 Codex 登录态后，运行 `make restart`。完成或中断卡片上的“开始新会话”按钮可清除当前飞书会话对应的 Codex thread，不影响其他会话；文字“新会话”仍作为兜底入口。
 
 ## 8. 常见问题
