@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,7 +31,12 @@ class FakeRunner:
 
 
 class FakeFeishu:
-    def __init__(self, fail_edit: bool = False, image_dir: Path | None = None):
+    def __init__(
+        self,
+        fail_edit: bool = False,
+        image_dir: Path | None = None,
+        edit_failures: int = 0,
+    ):
         self.replies: list[tuple[str, str]] = []
         self.reactions_added: list[tuple[str, str]] = []
         self.reactions_removed: list[tuple[str, str]] = []
@@ -39,6 +45,8 @@ class FakeFeishu:
         self.image_downloads: list[tuple[str, str]] = []
         self.sent_to_users: list[tuple[str, str, str]] = []
         self.fail_edit = fail_edit
+        self.edit_failures = edit_failures
+        self.card_update_attempted = asyncio.Event()
         self.image_dir = image_dir
 
     async def reply_text(self, message_id: str, text: str) -> str:
@@ -50,7 +58,11 @@ class FakeFeishu:
         return f"card_{len(self.card_replies)}"
 
     async def update_card(self, message_id: str, card: dict[str, object]) -> None:
+        self.card_update_attempted.set()
         if self.fail_edit:
+            raise RuntimeError("edit failed")
+        if self.edit_failures > 0:
+            self.edit_failures -= 1
             raise RuntimeError("edit failed")
         self.card_updates.append((message_id, card))
 
@@ -401,6 +413,61 @@ async def test_agent_falls_back_to_final_reply_when_status_edit_fails(tmp_path: 
         ("om_1", "reaction_1"),
         ("om_1", "reaction_2"),
     ]
+
+
+async def test_status_stream_retries_after_transient_card_update_failure(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu(edit_failures=1)
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        FakeCodex(),  # type: ignore[arg-type]
+    )
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    queue.put_nowait("调用工具：calendar / list_events")
+
+    stream = asyncio.create_task(service._stream_status("card_1", "om_1", queue))
+    await asyncio.wait_for(feishu.card_update_attempted.wait(), timeout=2)
+    feishu.card_update_attempted.clear()
+    await asyncio.wait_for(feishu.card_update_attempted.wait(), timeout=2)
+    queue.put_nowait(None)
+    await asyncio.wait_for(stream, timeout=1)
+
+    assert len(feishu.card_updates) == 1
+    message_id, card = feishu.card_updates[0]
+    assert message_id == "card_1"
+    details = card["body"]["elements"][1]["content"]  # type: ignore[index]
+    assert details == "**1.** 调用工具：calendar / list_events"
+
+
+async def test_status_stream_batches_progress_until_refresh_is_due(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        FakeCodex(),  # type: ignore[arg-type]
+    )
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    stream = asyncio.create_task(service._stream_status("card_1", "om_1", queue))
+
+    queue.put_nowait("调用工具：calendar / list_events")
+    await asyncio.sleep(0)
+    assert feishu.card_updates == []
+
+    queue.put_nowait(None)
+    await asyncio.wait_for(stream, timeout=1)
+    assert len(feishu.card_updates) == 1
 
 
 async def test_failed_agent_reply_uses_facepalm_reaction(tmp_path: Path) -> None:

@@ -463,12 +463,15 @@ class GatewayService:
                 elif step not in steps:
                     steps.append(step)
             now = loop.time()
-            if now >= next_refresh:
+            refresh_due = now >= next_refresh
+            if refresh_due:
                 elapsed_intervals = int(now - next_refresh) + 1
                 next_refresh += elapsed_intervals
             elapsed_seconds = int(now - started)
             render = (elapsed_seconds, tuple(steps[-6:]))
             if render == last_render:
+                continue
+            if not refresh_due and not finished:
                 continue
             try:
                 await self.feishu.update_card(
@@ -478,7 +481,6 @@ class GatewayService:
                 last_render = render
             except Exception:
                 logger.exception("failed to update status message_id=%s", status_message_id)
-                return
 
     async def _start_status(self, reply_to_message_id: str) -> str | None:
         try:
