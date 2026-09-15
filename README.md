@@ -118,7 +118,8 @@ API 和 worker，不会中断 updater 自身。
 ## HTTP 接口
 
 - `GET /health`：API 进程存活。
-- `GET /readyz`：CLI、SQLite、worker 和 Codex app-server 就绪。
+- `GET /readyz`：CLI、SQLite、worker 和 Codex app-server 就绪；worker 只有在飞书
+  WebSocket 已连接时才会就绪，重连期间返回 503。
 - `GET /admin/stats`：需 `Authorization: Bearer <GATEWAY_ADMIN_TOKEN>`。
 - `POST /internal/events`：worker 使用的本机事件入口，需相同 Bearer token。
 - `POST /internal/menu-actions`：worker 使用的菜单事件入口，需相同 Bearer token。

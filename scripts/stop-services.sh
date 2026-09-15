@@ -27,5 +27,15 @@ for pid in "${pids[@]}"; do
   fi
 done
 
+if [[ -f .env ]]; then
+  set -a
+  source .env
+  set +a
+fi
+if [[ -n "${GATEWAY_LARK_PROFILE:-}" ]]; then
+  LARK_CLI_NO_PROXY=1 lark-cli event stop \
+    --profile "$GATEWAY_LARK_PROFILE" --json >/dev/null
+fi
+
 rm -f run/worker-ready.json run/worker-heartbeat
 echo "gateway services stopped"

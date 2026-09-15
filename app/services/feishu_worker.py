@@ -22,6 +22,14 @@ EVENT_ROUTES = (
 REQUIRED_EVENT_KEYS = frozenset(
     {"im.message.receive_v1", "card.action.trigger"}
 )
+PROXY_ENV_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
 
 
 class FeishuWorker:
@@ -30,8 +38,10 @@ class FeishuWorker:
         self._stopping = False
         self._http: httpx.AsyncClient | None = None
         self._ready_events: set[str] = set()
+        self._source_connected = False
 
     async def run_forever(self) -> None:
+        self.settings.worker_ready_file.unlink(missing_ok=True)
         self._http = httpx.AsyncClient(timeout=10, trust_env=False)
         try:
             await asyncio.gather(
@@ -71,7 +81,7 @@ class FeishuWorker:
         url_attr: str,
         parser: Callable[[dict[str, Any]], MessageEvent | CardActionEvent | MenuEvent],
     ) -> int:
-        env = os.environ.copy()
+        env = self._consumer_env()
         env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
         env["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
         command = [
@@ -123,6 +133,14 @@ class FeishuWorker:
             with suppress(asyncio.CancelledError):
                 await heartbeat_task
 
+    @staticmethod
+    def _consumer_env() -> dict[str, str]:
+        env = os.environ.copy()
+        if env.get("LARK_CLI_NO_PROXY", "").lower() in {"1", "true", "yes"}:
+            for name in PROXY_ENV_VARS:
+                env.pop(name, None)
+        return env
+
     async def _watch_stderr(self, stream: asyncio.StreamReader, event_key: str) -> None:
         async for raw_line in stream:
             line = raw_line.decode(errors="replace").rstrip()
@@ -131,6 +149,15 @@ class FeishuWorker:
                 self._update_ready_file()
                 self._touch_heartbeat()
                 logger.info("event consumer ready event_key=%s", event_key)
+            elif line.startswith("[source] feishu-websocket: connected"):
+                self._source_connected = True
+                self._update_ready_file()
+                self._touch_heartbeat()
+                logger.info("event source connected")
+            elif line.startswith("[source] feishu-websocket: reconnecting"):
+                self._source_connected = False
+                self._update_ready_file()
+                logger.warning("event source disconnected: %s", line)
             else:
                 logger.info("lark-event: %s", line)
 
@@ -169,7 +196,9 @@ class FeishuWorker:
 
     def _update_ready_file(self) -> None:
         ready_file = self.settings.worker_ready_file
-        if not REQUIRED_EVENT_KEYS.issubset(self._ready_events):
+        if not self._source_connected or not REQUIRED_EVENT_KEYS.issubset(
+            self._ready_events
+        ):
             ready_file.unlink(missing_ok=True)
             return
         ready_file.parent.mkdir(parents=True, exist_ok=True)
@@ -177,6 +206,7 @@ class FeishuWorker:
             json.dumps(
                 {
                     "ready_at": datetime.now(UTC).isoformat(),
+                    "source_connected": True,
                     "event_keys": sorted(self._ready_events),
                     "optional_event_keys": sorted(
                         event_key
