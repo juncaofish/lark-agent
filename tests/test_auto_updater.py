@@ -183,3 +183,53 @@ async def test_already_checked_out_update_reports_last_success_as_previous(
 
     assert await updater.check_once() is True
     assert "aaaaaaa -> bbbbbbb" in feishu.messages[0][1]
+
+
+def test_updater_removes_proxy_environment_for_uv_when_proxy_is_disabled(
+    tmp_path, monkeypatch
+) -> None:
+    updater = AutoUpdater(settings(tmp_path))
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:7897")
+
+    env = updater._subprocess_env("uv")
+
+    assert "HTTP_PROXY" not in env
+    assert "HTTPS_PROXY" not in env
+    assert "ALL_PROXY" not in env
+
+
+def test_updater_preserves_proxy_environment_for_uv_when_enabled(
+    tmp_path, monkeypatch
+) -> None:
+    configured = settings(tmp_path).model_copy(update={"dependency_use_proxy": True})
+    updater = AutoUpdater(configured)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+
+    env = updater._subprocess_env("uv")
+
+    assert env["HTTPS_PROXY"] == "http://127.0.0.1:7897"
+
+
+def test_updater_preserves_proxy_environment_for_git(tmp_path, monkeypatch) -> None:
+    updater = AutoUpdater(settings(tmp_path))
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+
+    env = updater._subprocess_env("git")
+
+    assert env["HTTPS_PROXY"] == "http://127.0.0.1:7897"
+
+
+def test_updater_error_detail_keeps_actionable_cause(tmp_path) -> None:
+    updater = AutoUpdater(settings(tmp_path))
+    result = ProcessResult(
+        1,
+        "",
+        "Failed to fetch package\nConnection refused\npackage depends on certifi\n",
+    )
+
+    detail = updater._error_detail(result)
+
+    assert detail == (
+        "Failed to fetch package\nConnection refused\npackage depends on certifi"
+    )

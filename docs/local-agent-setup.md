@@ -288,12 +288,17 @@ GATEWAY_INTERNAL_MENU_ACTIONS_URL=http://127.0.0.1:20021/internal/menu-actions
 
 ### 代理导致连接失败
 
-启动脚本默认设置 `LARK_CLI_NO_PROXY=1`，避免 `lark-cli` 继承本机 HTTP/SOCKS 代理。确实需要代理时，在启动服务前显式设置：
+启动脚本默认设置 `LARK_CLI_NO_PROXY=1`，避免飞书事件连接继承本机 HTTP/SOCKS
+代理。`git fetch` 和 Codex 等通用联网操作仍继承代理。确实需要飞书也走代理时，
+在启动服务前显式设置：
 
 ```bash
 export LARK_CLI_NO_PROXY=0
 make restart
 ```
+
+自动更新的 `uv sync` 默认直连依赖镜像，不影响 `git fetch` 使用代理。依赖镜像也必须
+通过代理访问时，在 `.env` 中设置 `GATEWAY_DEPENDENCY_USE_PROXY=true`。
 
 ## 9. 安全边界
 

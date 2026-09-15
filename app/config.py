@@ -61,6 +61,7 @@ class Settings(BaseSettings):
     auto_update_remote: str = "origin"
     auto_update_branch: str = "main"
     auto_update_interval_seconds: int = Field(default=60, ge=15, le=3600)
+    dependency_use_proxy: bool = False
     auto_update_notify_user: str = ""
     auto_update_state_file: Path = Path("run/auto-update-state.json")
     log_level: str = "INFO"

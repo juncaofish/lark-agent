@@ -14,6 +14,14 @@ from app.services.command_runner import CommandRunner
 from app.services.feishu_client import FeishuClient
 
 logger = logging.getLogger(__name__)
+PROXY_ENV_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
 
 
 @dataclass(frozen=True)
@@ -221,8 +229,7 @@ class AutoUpdater:
     ) -> ProcessResult:
         result = await self._run(*command, cwd=cwd, timeout=timeout)
         if result.exit_code != 0:
-            detail = result.stderr.strip().splitlines()
-            message = detail[-1][:500] if detail else f"command exited {result.exit_code}"
+            message = self._error_detail(result)
             raise UpdateError(stage, message)
         return result
 
@@ -234,6 +241,7 @@ class AutoUpdater:
             cwd=cwd or self.project_dir,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=self._subprocess_env(command[0]),
         )
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
@@ -250,6 +258,20 @@ class AutoUpdater:
             stdout.decode(errors="replace"),
             stderr.decode(errors="replace"),
         )
+
+    def _subprocess_env(self, command: str) -> dict[str, str]:
+        env = os.environ.copy()
+        if command == "uv" and not self.settings.dependency_use_proxy:
+            for name in PROXY_ENV_VARS:
+                env.pop(name, None)
+        return env
+
+    @staticmethod
+    def _error_detail(result: ProcessResult) -> str:
+        lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+        if not lines:
+            return f"command exited {result.exit_code}"
+        return "\n".join(lines[-8:])[-1000:]
 
     def _initialize_state(self) -> None:
         if self.settings.auto_update_state_file.exists():
