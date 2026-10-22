@@ -3,6 +3,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from pydantic import SecretStr
 
 from app.config import Settings
@@ -443,7 +444,7 @@ async def test_status_stream_retries_after_transient_card_update_failure(
     message_id, card = feishu.card_updates[0]
     assert message_id == "card_1"
     details = card["body"]["elements"][1]["content"]  # type: ignore[index]
-    assert details == "**1.** 调用工具：calendar / list_events"
+    assert details == "调用工具：calendar / list_events"
 
 
 async def test_status_stream_batches_progress_until_refresh_is_due(tmp_path: Path) -> None:
@@ -761,3 +762,37 @@ async def test_unauthorized_menu_action_is_ignored(tmp_path: Path) -> None:
 
     assert feishu.sent_to_users == []
     assert restarter.calls == []
+
+
+@pytest.mark.parametrize("status", ["completed", "interrupted"])
+async def test_structured_calls_survive_final_card(tmp_path: Path, status: str) -> None:
+    from app.services.progress import ToolActivity
+
+    class ToolCodex(FakeCodex):
+        async def run(self, chat_id, query, request_id="", on_progress=None, image_paths=()):
+            on_progress(ToolActivity("call_1", "执行命令 · pwd", arguments="pwd"))
+            if status == "completed":
+                on_progress(
+                    ToolActivity(
+                        "call_1", "执行命令 · pwd", status="completed", output="/work", exit_code=0
+                    )
+                )
+            return AgentResult(status, "完成" if status == "completed" else "任务已中断。")
+
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    service = GatewayService(
+        config, repository, FakeRunner(CommandResult((), 0, "", "", 1)), feishu, ToolCodex()
+    )
+    await service.handle_message(event("查看目录"))
+    final = feishu.card_updates[-1][1]
+    record = final["body"]["elements"][1]
+    assert record["tag"] == "collapsible_panel"
+    assert record["expanded"] is False
+    assert len(record["elements"]) == 1
+    call = record["elements"][0]
+    assert ("成功" if status == "completed" else "已中断") in call["header"]["title"]["content"]
+    assert "pwd" in call["elements"][0]["content"]
+    assert final["body"]["elements"][-1]["element_id"] == "new_session"

@@ -3,7 +3,6 @@ import json
 import logging
 import secrets
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,9 +12,11 @@ from app.models import AgentResult
 from app.services.codex_app_server import (
     AppServerError,
     CodexAppServer,
+    ProgressCallback,
     TurnExecutionTimeout,
     TurnStartTimeout,
 )
+from app.services.progress import assistant_text
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,7 @@ class CodexAgent:
         chat_id: str,
         request: str,
         request_id: str = "",
-        on_progress: Callable[[str], None] | None = None,
+        on_progress: ProgressCallback | None = None,
         image_paths: tuple[Path, ...] = (),
     ) -> AgentResult:
         queued_at = time.monotonic()
@@ -280,7 +281,7 @@ class CodexAgent:
             payload = json.loads(raw)
             return AgentResult(
                 status=str(payload["status"]),
-                message=str(payload["message"]),
+                message=assistant_text(str(payload["message"])),
                 confirmation_argv=tuple(payload.get("confirmation_argv") or ()),
                 duration_ms=duration_ms,
                 thread_id=thread_id,

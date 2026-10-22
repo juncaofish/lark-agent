@@ -6,23 +6,23 @@ from app.services.status_card import (
 )
 
 
-def test_progress_card_uses_card_2_and_limits_steps() -> None:
+def test_progress_card_shows_latest_commentary() -> None:
     card = build_progress_card([f"步骤 {index}" for index in range(8)])
 
     assert card["schema"] == "2.0"
     assert card["header"]["template"] == "blue"  # type: ignore[index]
     details = card["body"]["elements"][1]["content"]  # type: ignore[index]
     assert "步骤 0" not in details
-    assert "步骤 2" in details
+    assert "步骤 2" not in details
     assert "步骤 7" in details
 
 
-def test_empty_progress_card_uses_fast_status_copy() -> None:
+def test_empty_progress_card_shows_preparing() -> None:
     card = build_progress_card([])
 
     focus = card["body"]["elements"][0]["columns"][0]["elements"][0]["content"]  # type: ignore[index]
     details = card["body"]["elements"][1]["content"]  # type: ignore[index]
-    assert "光速施工中... 🧱 已用时 00:00:00" in focus
+    assert "处理中 · 已用时 00:00:00" in focus
     assert details == "任务已接收，正在准备执行步骤"
     assert "光速施工中..." not in details
 
@@ -31,22 +31,7 @@ def test_progress_card_formats_elapsed_time() -> None:
     card = build_progress_card([], elapsed_seconds=3661)
 
     focus = card["body"]["elements"][0]["columns"][0]["elements"][0]["content"]  # type: ignore[index]
-    assert "光速施工中... 💨 已用时 01:01:01" in focus
-
-
-def test_progress_card_animates_spinner_with_elapsed_time() -> None:
-    frames = []
-    for elapsed_seconds in range(4):
-        card = build_progress_card([], elapsed_seconds=elapsed_seconds)
-        focus = card["body"]["elements"][0]["columns"][0]["elements"][0]["content"]  # type: ignore[index]
-        frames.append(focus)
-
-    assert [frame.split("...")[1].strip().split()[0] for frame in frames] == [
-        "🧱",
-        "💨",
-        "🧱",
-        "💨",
-    ]
+    assert "处理中 · 已用时 01:01:01" in focus
 
 
 def test_progress_card_has_bound_stop_button() -> None:

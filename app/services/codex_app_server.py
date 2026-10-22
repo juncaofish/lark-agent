@@ -9,9 +9,11 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.services.progress import ProgressEvent, ToolActivity, assistant_text
+
 logger = logging.getLogger(__name__)
 
-ProgressCallback = Callable[[str], None]
+ProgressCallback = Callable[[ProgressEvent], None]
 TurnStartedCallback = Callable[[str, str], Awaitable[None]]
 APP_SERVER_STREAM_LIMIT = 64 * 1024 * 1024
 SENSITIVE_NAME = re.compile(
@@ -290,7 +292,7 @@ class CodexAppServer:
             return
         turn_id = params.get("turnId")
         if isinstance(turn_id, str):
-            progress = _progress_text(str(method), params)
+            progress = _progress_event(str(method), params)
             thread_id = params.get("threadId")
             callback = self._progress_callbacks.get(turn_id)
             if not callback and isinstance(thread_id, str):
@@ -344,6 +346,104 @@ class CodexAppServer:
             line = raw_line.decode(errors="replace").rstrip()
             self._stderr_lines.append(line)
             logger.info("codex_app_server: %s", line)
+
+
+def _progress_event(method: str, params: dict[str, object]) -> ProgressEvent | None:
+    item = params.get("item")
+    if not isinstance(item, dict) or method not in {"item/started", "item/completed"}:
+        return None
+    kind = item.get("type")
+    if kind == "agentMessage":
+        if method == "item/completed" and item.get("phase") == "commentary":
+            text = item.get("text")
+            if isinstance(text, str):
+                return _display_value(assistant_text(text), 800, parse_json=False)
+        return None
+    if kind not in {
+        "commandExecution",
+        "mcpToolCall",
+        "dynamicToolCall",
+        "webSearch",
+        "fileChange",
+    }:
+        return None
+    item_id = item.get("id")
+    if not isinstance(item_id, str) or not item_id:
+        return _progress_text(method, params)
+    running = method == "item/started"
+    status = "running" if running else "completed"
+    if not running:
+        raw_status = item.get("status")
+        if raw_status in {"failed", "declined"} or item.get("success") is False:
+            status = "failed"
+        elif raw_status == "interrupted":
+            status = "interrupted"
+        result = item.get("result")
+        if item.get("error") or (isinstance(result, dict) and result.get("isError")):
+            status = "failed"
+    arguments: object = ""
+    output: object = ""
+    cwd = ""
+    exit_code = item.get("exitCode")
+    if kind == "commandExecution":
+        name, _ = _command_parts(item)
+        name = f"执行命令 · {name}" if name else "执行命令"
+        command = item.get("command")
+        arguments = (
+            shlex.join(str(part) for part in command) if isinstance(command, list) else command
+        )
+        cwd = _display_value(item.get("cwd"), 300)
+        output = item.get("aggregatedOutput")
+        if not running and isinstance(exit_code, int) and exit_code != 0:
+            status = "failed"
+        elif not running and exit_code is None and status == "completed":
+            status = "unknown"
+    elif kind in {"mcpToolCall", "dynamicToolCall"}:
+        name = _tool_name(item) or "工具调用"
+        arguments = item.get("arguments")
+        output = item.get("error") or item.get("result") or item.get("contentItems")
+    elif kind == "webSearch":
+        name = "网页搜索"
+        arguments = item.get("query") or item.get("action")
+    else:
+        name = "修改文件"
+        arguments = item.get("changes")
+    duration = item.get("durationMs")
+    return ToolActivity(
+        item_id=item_id,
+        name=_display_value(name, 100),
+        status=status,
+        arguments=_display_value(arguments, 1000),
+        output=_display_value(output, 1600),
+        cwd=cwd,
+        exit_code=exit_code if isinstance(exit_code, int) else None,
+        duration_ms=duration if isinstance(duration, int) else None,
+    )
+
+
+def _display_value(value: object, limit: int, *, parse_json: bool = True) -> str:
+    """Redact before truncating; preserve line breaks in command/output previews."""
+    if value is None:
+        return ""
+    if parse_json and isinstance(value, str):
+        with suppress(json.JSONDecodeError):
+            value = json.loads(value)
+    value = _redact_value(value)
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
+    text = re.sub(
+        r"(?im)^(\s*(?:authorization|cookie|set-cookie)\s*:\s*).*$",
+        r"\1[已隐藏]",
+        text,
+    )
+    text = re.sub(r"(?i)\bBearer\s+[^\s\"']+", "Bearer [已隐藏]", text)
+    text = re.sub(
+        r"(?i)([\w-]*(?:authorization|cookie|password|passwd|secret|token|api[_-]?key)"
+        r"[\w-]*[\"']?\s*(?:[:=]\s*|\s+))(?:[\"'][^\"'\n]*[\"']|[^\s,;}]+)",
+        r"\1[已隐藏]",
+        text,
+    )
+    text = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]+)\b", "[已隐藏]", text)
+    return text if len(text) <= limit else text[:limit] + "\n…（内容已截断）"
 
 
 def _progress_text(method: str, params: dict[str, object]) -> str | None:
