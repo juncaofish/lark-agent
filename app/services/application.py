@@ -14,6 +14,7 @@ from app.services.command_runner import CommandRunner
 from app.services.feishu_client import FeishuClient
 from app.services.gateway_restarter import GatewayRestarter
 from app.services.memory import MemoryService
+from app.services.progress import ProgressEvent, ProgressState
 from app.services.status_card import (
     build_interrupted_card,
     build_new_session_card,
@@ -341,16 +342,17 @@ class GatewayService:
         self, event: MessageEvent, query: str, image_paths: tuple[Path, ...] = ()
     ) -> None:
         status_message_id = await self._start_status(event.message_id)
-        progress_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        progress_queue: asyncio.Queue[ProgressEvent | None] = asyncio.Queue()
+        progress = ProgressState()
         progress_task = (
             asyncio.create_task(
-                self._stream_status(status_message_id, event.message_id, progress_queue)
+                self._stream_status(status_message_id, event.message_id, progress_queue, progress)
             )
             if status_message_id
             else None
         )
 
-        def update_status(text: str) -> None:
+        def update_status(text: ProgressEvent) -> None:
             progress_queue.put_nowait(text)
 
         try:
@@ -400,6 +402,7 @@ class GatewayService:
                     status_message_id,
                     "Buddy 返回了不安全的确认请求，已拒绝。",
                     reactions=("FACEPALM",),
+                    progress=progress,
                 )
                 return
             token = await asyncio.to_thread(
@@ -417,6 +420,7 @@ class GatewayService:
                 f"确认：lark confirm {token}\n"
                 f"有效期：{self.settings.approval_ttl_seconds // 60} 分钟",
                 reactions=("DONE",),
+                progress=progress,
             )
             return
         interrupted = result.status == "interrupted"
@@ -435,19 +439,21 @@ class GatewayService:
             interrupted=interrupted,
             authorization_url=authorization_url,
             authorization_id=authorization_id,
+            progress=progress,
         )
 
     async def _stream_status(
         self,
         status_message_id: str,
         request_message_id: str,
-        queue: asyncio.Queue[str | None],
+        queue: asyncio.Queue[ProgressEvent | None],
+        progress: ProgressState | None = None,
     ) -> None:
-        steps: list[str] = []
+        progress = progress if progress is not None else ProgressState()
         loop = asyncio.get_running_loop()
         started = loop.time()
         next_refresh = started + 1
-        last_render = (0, ())
+        last_render = ""
         finished = False
         while not finished:
             try:
@@ -460,15 +466,18 @@ class GatewayService:
             for step in pending:
                 if step is None:
                     finished = True
-                elif step not in steps:
-                    steps.append(step)
+                else:
+                    progress.update(step)
             now = loop.time()
             refresh_due = now >= next_refresh
             if refresh_due:
                 elapsed_intervals = int(now - next_refresh) + 1
                 next_refresh += elapsed_intervals
             elapsed_seconds = int(now - started)
-            render = (elapsed_seconds, tuple(steps[-6:]))
+            card = build_progress_card(
+                progress.messages, elapsed_seconds, request_message_id, progress
+            )
+            render = json.dumps(card, ensure_ascii=False)
             if render == last_render:
                 continue
             if not refresh_due and not finished:
@@ -476,7 +485,7 @@ class GatewayService:
             try:
                 await self.feishu.update_card(
                     status_message_id,
-                    build_progress_card(steps, elapsed_seconds, request_message_id),
+                    card,
                 )
                 last_render = render
             except Exception:
@@ -501,14 +510,17 @@ class GatewayService:
         interrupted: bool = False,
         authorization_url: str = "",
         authorization_id: str = "",
+        progress: ProgressState | None = None,
     ) -> None:
+        if progress is not None:
+            progress.finish(interrupted)
         final_message_id = status_message_id
         if status_message_id:
             try:
                 card = (
-                    build_interrupted_card(text)
+                    build_interrupted_card(text, progress)
                     if interrupted
-                    else build_result_card(text, authorization_url, authorization_id)
+                    else build_result_card(text, authorization_url, authorization_id, progress)
                 )
                 await self.feishu.update_card(status_message_id, card)
             except Exception:
