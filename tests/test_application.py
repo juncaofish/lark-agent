@@ -35,7 +35,6 @@ class FakeFeishu:
     def __init__(
         self,
         fail_edit: bool = False,
-        image_dir: Path | None = None,
         edit_failures: int = 0,
     ):
         self.replies: list[tuple[str, str]] = []
@@ -48,7 +47,7 @@ class FakeFeishu:
         self.fail_edit = fail_edit
         self.edit_failures = edit_failures
         self.card_update_attempted = asyncio.Event()
-        self.image_dir = image_dir
+        self.downloads: list[Path] = []
 
     async def reply_text(self, message_id: str, text: str) -> str:
         self.replies.append((message_id, text))
@@ -74,13 +73,15 @@ class FakeFeishu:
     async def remove_reaction(self, message_id: str, reaction_id: str) -> None:
         self.reactions_removed.append((message_id, reaction_id))
 
-    async def download_image(self, message_id: str, image_key: str) -> Path:
-        self.image_downloads.append((message_id, image_key))
-        if self.image_dir is None:
-            raise RuntimeError("image unavailable")
-        image_path = self.image_dir / f"{image_key}.png"
-        image_path.write_bytes(b"image")
-        return image_path
+    async def download_resource(self, message_id, key, kind, directory):
+        if kind == "image":
+            self.image_downloads.append((message_id, key))
+        if key == "file_missing":
+            raise RuntimeError("download failed")
+        path = directory / (key + (".png" if kind == "image" else ".csv"))
+        path.write_bytes(b"image" if kind == "image" else b"total\n42")
+        self.downloads.append(path)
+        return path
 
     async def send_text_to_user(self, user_id: str, text: str, event_id: str) -> str:
         self.sent_to_users.append((user_id, text, event_id))
@@ -309,8 +310,7 @@ async def test_image_message_is_downloaded_and_sent_to_codex(tmp_path: Path) -> 
     repository = Repository(config.database_path)
     repository.initialize()
     runner = FakeRunner(CommandResult((), 0, "", "", 1))
-    image_path = tmp_path / "img_v3_abc123.png"
-    feishu = FakeFeishu(image_dir=tmp_path)
+    feishu = FakeFeishu()
     codex = FakeCodex(AgentResult("completed", "图片里是一只猫"))
     service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
     incoming = MessageEvent(
@@ -321,6 +321,7 @@ async def test_image_message_is_downloaded_and_sent_to_codex(tmp_path: Path) -> 
 
     assert feishu.image_downloads == [("om_image", "img_v3_abc123")]
     assert codex.calls == ["请分析用户发送的这张图片，并直接说明图片中的内容。"]
+    (image_path,) = feishu.downloads
     assert codex.image_paths == [(image_path,)]
     assert not image_path.exists()
     assert ("card_1", "PARTY") in feishu.reactions_added
@@ -349,7 +350,7 @@ async def test_post_message_sends_text_and_all_images_to_codex(tmp_path: Path) -
     repository = Repository(config.database_path)
     repository.initialize()
     runner = FakeRunner(CommandResult((), 0, "", "", 1))
-    feishu = FakeFeishu(image_dir=tmp_path)
+    feishu = FakeFeishu()
     codex = FakeCodex(AgentResult("completed", "两张图片的差异是..."))
     service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
     content = "请比较这两张图\n![Image](img_v3_first)\n![Image](img_v3_second)"
@@ -362,14 +363,8 @@ async def test_post_message_sends_text_and_all_images_to_codex(tmp_path: Path) -
         ("om_post", "img_v3_second"),
     ]
     assert codex.calls == [f"请结合用户发送的文字和图片处理请求。\n\n{content}"]
-    assert codex.image_paths == [
-        (
-            tmp_path / "img_v3_first.png",
-            tmp_path / "img_v3_second.png",
-        )
-    ]
-    assert not (tmp_path / "img_v3_first.png").exists()
-    assert not (tmp_path / "img_v3_second.png").exists()
+    assert codex.image_paths == [tuple(feishu.downloads)]
+    assert all(not path.exists() for path in feishu.downloads)
 
 
 async def test_unmentioned_group_message_is_ignored_without_prefix(tmp_path: Path) -> None:
@@ -796,3 +791,52 @@ async def test_structured_calls_survive_final_card(tmp_path: Path, status: str) 
     assert ("成功" if status == "completed" else "已中断") in call["header"]["title"]["content"]
     assert "pwd" in call["elements"][0]["content"]
     assert final["body"]["elements"][-1]["element_id"] == "new_session"
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_file_available_during_analysis_and_removed_after(tmp_path: Path, mixed: bool):
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+
+    class Reader(FakeCodex):
+        async def run(self, chat_id, query, **kwargs):
+            files = json.loads(query.split("\n附件：")[1])
+            assert files[0]["name"] == "../预算.csv"
+            path = Path(files[0]["path"])
+            assert path.read_text() == "total\n42"
+            assert path == feishu.downloads[-1]
+            return await super().run(chat_id, query, **kwargs)
+
+    codex = Reader()
+    runner = FakeRunner(CommandResult((), 0, "", "", 1))
+    service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
+    content = '<file key="file_v3_data" name="../预算.csv"/>'
+    if mixed:
+        content = "对照图表核对预算\n![Image](img_test)\n" + content
+    msg = MessageEvent("om_f", "ou_allowed", "oc_1", "p2p", "post" if mixed else "file", content)
+    await service.handle_message(msg)
+    assert len(codex.calls) == 1
+    if mixed:
+        assert "对照图表核对预算" in codex.calls[0]
+        assert codex.image_paths == [(feishu.downloads[0],)]
+    assert not feishu.downloads[-1].parent.exists()
+
+
+async def test_partial_download_cleaned_and_unauthorized_files_ignored(tmp_path: Path):
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    runner = FakeRunner(CommandResult((), 0, "", "", 1))
+    feishu, codex = FakeFeishu(), FakeCodex()
+    service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
+    file = '<file key="file_missing"/>'
+    await service.handle_message(MessageEvent("a", "ou_unknown", "oc_1", "p2p", "file", file))
+    await service.handle_message(MessageEvent("b", "ou_allowed", "oc_1", "group", "file", file))
+    assert not feishu.replies and not feishu.downloads
+    content = "![Image](img_first)" + file
+    await service.handle_message(MessageEvent("c", "ou_allowed", "oc_1", "p2p", "post", content))
+    assert "下载失败" in feishu.replies[0][1]
+    assert not feishu.downloads[0].parent.exists()
+    assert not codex.calls

@@ -4,8 +4,6 @@ from pathlib import Path
 
 from app.services.command_runner import CommandRunner
 
-IMAGE_DOWNLOAD_DIR = Path("/tmp/lark-cli-gateway-images")
-
 
 class FeishuClient:
     def __init__(self, runner: CommandRunner):
@@ -134,11 +132,11 @@ class FeishuClient:
         )
         _success_payload(result.exit_code, result.stdout, result.stderr)
 
-    async def download_image(self, message_id: str, image_key: str) -> Path:
-        output_dir = IMAGE_DOWNLOAD_DIR
-        output_dir.mkdir(parents=True, exist_ok=True)
-        output_root = output_dir.resolve()
-        filename = sha256(f"{message_id}:{image_key}".encode()).hexdigest()
+    async def download_resource(
+        self, message_id: str, key: str, kind: str, directory: Path
+    ) -> Path:
+        # Let the CLI infer the extension. Never use the sender's filename as a path.
+        filename = sha256(key.encode()).hexdigest()
         result = await self.runner.run(
             (
                 "im",
@@ -146,11 +144,11 @@ class FeishuClient:
                 "--message-id",
                 message_id,
                 "--file-key",
-                image_key,
+                key,
                 "--type",
-                "image",
+                kind,
                 "--output",
-                str(output_dir / filename),
+                str(directory / filename),
                 "--as",
                 "bot",
             )
@@ -158,10 +156,10 @@ class FeishuClient:
         payload = _success_payload(result.exit_code, result.stdout, result.stderr)
         saved_path = payload.get("saved_path")
         if not isinstance(saved_path, str) or not saved_path:
-            raise RuntimeError("lark-cli image download response is missing saved_path")
+            raise RuntimeError("lark-cli resource download response is missing saved_path")
         path = Path(saved_path).resolve()
-        if not path.is_relative_to(output_root) or not path.is_file():
-            raise RuntimeError("lark-cli image download did not create a file")
+        if path.parent != directory.resolve() or not path.is_file():
+            raise RuntimeError("lark-cli resource download did not create a file")
         return path
 
 
