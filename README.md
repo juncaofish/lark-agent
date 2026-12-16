@@ -31,7 +31,7 @@ lark confirm <token>
 
 token 仅限发起人使用，默认 10 分钟过期。
 
-无法识别为精确 CLI 域的请求会交给 Codex。私聊中直接发送图片或包含多张图片的图文消息时，Gateway 会保留正文、下载所有图片并交给 Codex 分析；临时图片会在本轮结束后删除。当前配置使用 `gpt-5.6-sol`、`low` 推理和 `danger-full-access` sandbox，并显式启用网络访问与实时 Web 搜索。Codex 可执行通用 shell/文件任务，并通过 `lark-cli` 完成飞书操作。精确 CLI 指令继续走快速路径，不消耗模型调用。
+无法识别为精确 CLI 域的请求会交给 Codex。私聊可直接发送文件、图片或图文消息。Gateway 保留图文的标题、正文和图片顺序，将图片交给模型，并让 Agent 用本地工具读取文件。单独发文件时默认概括内容，具体格式支持取决于本机可用的解析工具。机器人需有读取消息资源的权限。每条消息使用独立临时目录，本轮结束后删除附件，后续需要重新读取原件时请重新上传。当前配置使用 `gpt-5.6-sol`、`low` 推理和 `danger-full-access` sandbox，并显式启用网络访问与实时 Web 搜索。Codex 可执行通用 shell/文件任务，并通过 `lark-cli` 完成飞书操作。精确 CLI 指令继续走快速路径，不消耗模型调用。
 
 每个飞书 `chat_id` 对应一个持久化 Codex thread。映射保存在 SQLite 的 `codex_sessions` 表中；API 重启后通过 `thread/resume` 恢复，后续消息通过 `turn/start` 继续同一上下文。发送 `新会话` 可解除当前 chat 的映射，下一条自然语言消息会创建新 thread。
 

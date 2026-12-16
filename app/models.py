@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -15,6 +16,10 @@ class MessageEvent:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "MessageEvent":
+        if payload.get("message_type") in ("image", "file", "post") and isinstance(
+            payload.get("content"), dict
+        ):
+            payload = {**payload, "content": json.dumps(payload["content"], ensure_ascii=False)}
         required = ("message_id", "sender_id", "chat_id", "chat_type", "message_type", "content")
         missing = [key for key in required if not isinstance(payload.get(key), str)]
         if missing:
