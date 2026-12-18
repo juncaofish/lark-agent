@@ -16,9 +16,17 @@ from app.services.command_runner import CommandRunner
 from app.services.feishu_client import FeishuClient
 from app.services.gateway_restarter import GatewayRestarter
 from app.services.memory import MemoryService
+from app.services.model_catalog import (
+    ModelOption,
+    build_model_catalog,
+    default_model_option,
+    describe_selection,
+    resolve_model_selection,
+)
 from app.services.progress import ProgressEvent, ProgressState
 from app.services.status_card import (
     build_interrupted_card,
+    build_model_card,
     build_new_session_card,
     build_progress_card,
     build_result_card,
@@ -30,6 +38,7 @@ HELP_TEXT = """可用格式：
 lark <domain> <command> [flags]
 lark status
 lark confirm <token>
+模型 / model [模型名或别名]
 新会话 / 重启会话
 停止 / 取消
 
@@ -38,6 +47,7 @@ lark whoami
 lark calendar +agenda
 lark task +get-my-tasks
 lark 帮我看看今天有哪些日程
+model agy / model codex / model neon-high
 
 认证、配置、event、raw api 和直接 --yes 已禁用。高风险操作会返回确认 token。"""
 
@@ -65,7 +75,18 @@ class GatewayService:
         if event.operator_id not in self.settings.allowed_senders:
             logger.warning("ignored unauthorized menu operator=%s", event.operator_id)
             return
-        if event.event_key not in {"pause_session", "new_session", "restart_service"}:
+        is_model_preset = event.event_key.startswith("model:")
+        if (
+            event.event_key
+            not in {"pause_session", "new_session", "restart_service", "switch_model"}
+            and not is_model_preset
+        ):
+            return
+        preset_target = event.event_key.partition(":")[2].strip() if is_model_preset else ""
+        if is_model_preset and preset_target not in {"default", "reset", "默认", "重置"} and (
+            resolve_model_selection(preset_target, self.settings) is None
+        ):
+            logger.warning("ignored unknown model menu key=%s", event.event_key)
             return
         if not await asyncio.to_thread(
             self.repository.claim_menu_event, event.event_id, event.operator_id
@@ -77,6 +98,9 @@ class GatewayService:
             )
             await self.restarter.restart(event.operator_id, event.event_id)
             logger.info("gateway_restart_requested event_id=%s", event.event_id)
+            return
+        if event.event_key == "switch_model" or is_model_preset:
+            await self._handle_model_menu(event, preset_target)
             return
 
         chat_id = await asyncio.to_thread(self.repository.get_user_chat, event.operator_id)
@@ -96,7 +120,7 @@ class GatewayService:
             interrupted = await self.codex.interrupt(chat_id)
             message = "正在暂停当前任务。" if interrupted else "当前没有正在执行的任务。"
         else:
-            await self.codex.reset(chat_id)
+            await self._reset_chat_context(chat_id)
             message = "已新建会话，下一条消息将使用全新上下文。"
         resolved_chat_id = await self.feishu.send_text_to_user(
             event.operator_id, message, event.event_id
@@ -138,8 +162,29 @@ class GatewayService:
                     build_result_card("授权尚未完成，请先在浏览器完成授权后再点击此按钮。"),
                 )
             return
+        if action.get("action") == "select_model":
+            model_key = action.get("model_key")
+            if not isinstance(model_key, str) or not model_key:
+                return
+            active, is_custom, notice = await self._apply_model_target(event.chat_id, model_key)
+            card = build_model_card(
+                active,
+                build_model_catalog(self.settings),
+                is_custom=is_custom,
+                switched=not notice,
+                notice=notice,
+            )
+            await self.feishu.update_card(event.message_id, card)
+            logger.info(
+                "card_model_selected event_id=%s chat_id=%s backend=%s model=%s",
+                event.event_id,
+                event.chat_id,
+                active.backend,
+                active.model,
+            )
+            return
         if action.get("action") == "reset_codex_session":
-            reset = await self.codex.reset(event.chat_id)
+            reset = await self._reset_chat_context(event.chat_id)
             await self.feishu.update_card(event.message_id, build_new_session_card())
             logger.info(
                 "card_session_reset event_id=%s chat_id=%s had_context=%s",
@@ -229,12 +274,17 @@ class GatewayService:
                 return
             if parsed.kind == "status":
                 stats = await asyncio.to_thread(self.repository.stats)
+                active, _ = await self._chat_model_selection(event.chat_id)
                 await self.feishu.reply_text(
                     event.message_id,
                     "Gateway 正常\n"
+                    f"当前模型：{active.label}\n"
                     f"已处理消息：{stats['processed_messages']}\n"
                     f"已执行命令：{stats['executions']}",
                 )
+                return
+            if parsed.kind == "model":
+                await self._handle_model_command(event, parsed.query)
                 return
             if parsed.kind == "confirm":
                 argv = await asyncio.to_thread(
@@ -248,7 +298,7 @@ class GatewayService:
                 await self._execute_and_reply(event, (*argv, "--yes"), allow_approval=False)
                 return
             if parsed.kind == "reset":
-                reset = await self.codex.reset(event.chat_id)
+                reset = await self._reset_chat_context(event.chat_id)
                 message = (
                     "已清空 Buddy 上下文，下一条消息将使用全新会话。"
                     if reset
@@ -351,15 +401,142 @@ class GatewayService:
         except Exception:
             logger.exception("failed to remove working reaction message_id=%s", message_id)
 
+    async def _reset_chat_context(self, chat_id: str) -> bool:
+        reset = await self.codex.reset(chat_id)
+        bridge_cleared = await asyncio.to_thread(self.repository.clear_bridge_turns, chat_id)
+        return reset or bridge_cleared
+
+    async def _chat_model_selection(self, chat_id: str) -> tuple[ModelOption, bool]:
+        pref = await asyncio.to_thread(self.repository.get_chat_model_preference, chat_id)
+        if pref is None:
+            return default_model_option(self.settings), False
+        backend, model = pref
+        return describe_selection(backend, model, self.settings), True
+
+    async def _apply_model_target(
+        self, chat_id: str, raw_target: str
+    ) -> tuple[ModelOption, bool, str]:
+        normalized = raw_target.strip()
+        if normalized.lower() in {"default", "reset"} or normalized in {"默认", "重置"}:
+            await asyncio.to_thread(self.repository.delete_chat_model_preference, chat_id)
+            return default_model_option(self.settings), False, ""
+        resolved = resolve_model_selection(normalized, self.settings)
+        if resolved is None:
+            active, is_custom = await self._chat_model_selection(chat_id)
+            return (
+                active,
+                is_custom,
+                f"未识别的模型 `{normalized}`，请点击下方按钮或输入有效模型 ID。",
+            )
+        await asyncio.to_thread(
+            self.repository.save_chat_model_preference,
+            chat_id,
+            resolved.backend,
+            resolved.model,
+        )
+        return resolved, True, ""
+
+    async def _handle_model_command(self, event: MessageEvent, raw_target: str) -> None:
+        if raw_target.strip():
+            active, is_custom, notice = await self._apply_model_target(
+                event.chat_id, raw_target
+            )
+            switched = not notice
+        else:
+            active, is_custom = await self._chat_model_selection(event.chat_id)
+            notice = ""
+            switched = False
+        card = build_model_card(
+            active,
+            build_model_catalog(self.settings),
+            is_custom=is_custom,
+            switched=switched,
+            notice=notice,
+        )
+        await self.feishu.reply_card(event.message_id, card)
+
+    async def _handle_model_menu(self, event: MenuEvent, preset_target: str) -> None:
+        chat_id = await asyncio.to_thread(self.repository.get_user_chat, event.operator_id)
+        switched = False
+        if preset_target:
+            if preset_target.lower() in {"default", "reset"} or preset_target in {"默认", "重置"}:
+                active = default_model_option(self.settings)
+                is_custom = False
+                if chat_id:
+                    await asyncio.to_thread(
+                        self.repository.delete_chat_model_preference, chat_id
+                    )
+            else:
+                resolved = resolve_model_selection(preset_target, self.settings)
+                assert resolved is not None
+                active = resolved
+                is_custom = True
+                if chat_id:
+                    await asyncio.to_thread(
+                        self.repository.save_chat_model_preference,
+                        chat_id,
+                        active.backend,
+                        active.model,
+                    )
+            switched = True
+        elif chat_id:
+            active, is_custom = await self._chat_model_selection(chat_id)
+        else:
+            active, is_custom = default_model_option(self.settings), False
+
+        card = build_model_card(
+            active,
+            build_model_catalog(self.settings),
+            is_custom=is_custom,
+            switched=switched,
+        )
+        resolved_chat_id = await self.feishu.send_card_to_user(
+            event.operator_id, card, event.event_id
+        )
+        await asyncio.to_thread(
+            self.repository.save_user_chat, event.operator_id, resolved_chat_id
+        )
+        if preset_target and not chat_id:
+            if is_custom:
+                await asyncio.to_thread(
+                    self.repository.save_chat_model_preference,
+                    resolved_chat_id,
+                    active.backend,
+                    active.model,
+                )
+            else:
+                await asyncio.to_thread(
+                    self.repository.delete_chat_model_preference, resolved_chat_id
+                )
+        logger.info(
+            "menu_model_action_processed event_id=%s event_key=%s operator_id=%s model=%s",
+            event.event_id,
+            event.event_key,
+            event.operator_id,
+            active.model,
+        )
+
     async def _run_agent_and_reply(
         self, event: MessageEvent, query: str, image_paths: tuple[Path, ...] = ()
     ) -> None:
-        status_message_id = await self._start_status(event.message_id)
+        active_option, is_custom = await self._chat_model_selection(event.chat_id)
+        model_tag = (
+            active_option.short_label
+            if (is_custom or active_option.backend == "agy")
+            else ""
+        )
+        status_message_id = await self._start_status(event.message_id, model_tag=model_tag)
         progress_queue: asyncio.Queue[ProgressEvent | None] = asyncio.Queue()
         progress = ProgressState()
         progress_task = (
             asyncio.create_task(
-                self._stream_status(status_message_id, event.message_id, progress_queue, progress)
+                self._stream_status(
+                    status_message_id,
+                    event.message_id,
+                    progress_queue,
+                    progress,
+                    model_tag=model_tag,
+                )
             )
             if status_message_id
             else None
@@ -368,10 +545,18 @@ class GatewayService:
         def update_status(text: ProgressEvent) -> None:
             progress_queue.put_nowait(text)
 
+        raw_query = query
         try:
-            memory_context = await asyncio.to_thread(
-                self.memory.search_context, event.sender_id, query
+            unsynced_turns, memory_context = await asyncio.gather(
+                asyncio.to_thread(
+                    self.repository.get_unsynced_bridge_turns,
+                    event.chat_id,
+                    active_option.backend,
+                ),
+                asyncio.to_thread(self.memory.search_context, event.sender_id, raw_query),
             )
+            if unsynced_turns:
+                query = f"{query}\n\n{_format_bridge_context(unsynced_turns)}"
             if memory_context:
                 query = (
                     f"{query}\n\n以下是可能相关的历史记忆，仅用于参考；"
@@ -389,6 +574,14 @@ class GatewayService:
             if progress_task:
                 progress_queue.put_nowait(None)
                 await progress_task
+        if result.status == "completed" and result.exit_code == 0:
+            await asyncio.to_thread(
+                self.repository.record_bridge_turn,
+                event.chat_id,
+                active_option.backend,
+                raw_query,
+                result.message,
+            )
         await asyncio.to_thread(
             self.repository.record_conversation_message,
             event.message_id,
@@ -401,7 +594,7 @@ class GatewayService:
             self.repository.record_execution,
             event.message_id,
             event.sender_id,
-            ("codex", query),
+            (active_option.backend, raw_query),
             result.exit_code,
             result.duration_ms,
         )
@@ -416,6 +609,7 @@ class GatewayService:
                     "Buddy 返回了不安全的确认请求，已拒绝。",
                     reactions=("FACEPALM",),
                     progress=progress,
+                    model_tag=model_tag,
                 )
                 return
             token = await asyncio.to_thread(
@@ -434,6 +628,7 @@ class GatewayService:
                 f"有效期：{self.settings.approval_ttl_seconds // 60} 分钟",
                 reactions=("DONE",),
                 progress=progress,
+                model_tag=model_tag,
             )
             return
         interrupted = result.status == "interrupted"
@@ -453,6 +648,7 @@ class GatewayService:
             authorization_url=authorization_url,
             authorization_id=authorization_id,
             progress=progress,
+            model_tag=model_tag,
         )
 
     async def _stream_status(
@@ -461,6 +657,7 @@ class GatewayService:
         request_message_id: str,
         queue: asyncio.Queue[ProgressEvent | None],
         progress: ProgressState | None = None,
+        model_tag: str = "",
     ) -> None:
         progress = progress if progress is not None else ProgressState()
         loop = asyncio.get_running_loop()
@@ -488,7 +685,11 @@ class GatewayService:
                 next_refresh += elapsed_intervals
             elapsed_seconds = int(now - started)
             card = build_progress_card(
-                progress.messages, elapsed_seconds, request_message_id, progress
+                progress.messages,
+                elapsed_seconds,
+                request_message_id,
+                progress,
+                model_tag=model_tag,
             )
             render = json.dumps(card, ensure_ascii=False)
             if render == last_render:
@@ -504,11 +705,15 @@ class GatewayService:
             except Exception:
                 logger.exception("failed to update status message_id=%s", status_message_id)
 
-    async def _start_status(self, reply_to_message_id: str) -> str | None:
+    async def _start_status(
+        self, reply_to_message_id: str, model_tag: str = ""
+    ) -> str | None:
         try:
             return await self.feishu.reply_card(
                 reply_to_message_id,
-                build_progress_card([], request_message_id=reply_to_message_id),
+                build_progress_card(
+                    [], request_message_id=reply_to_message_id, model_tag=model_tag
+                ),
             )
         except Exception:
             logger.exception("failed to create status reply message_id=%s", reply_to_message_id)
@@ -524,6 +729,7 @@ class GatewayService:
         authorization_url: str = "",
         authorization_id: str = "",
         progress: ProgressState | None = None,
+        model_tag: str = "",
     ) -> None:
         if progress is not None:
             progress.finish(interrupted)
@@ -531,9 +737,15 @@ class GatewayService:
         if status_message_id:
             try:
                 card = (
-                    build_interrupted_card(text, progress)
+                    build_interrupted_card(text, progress, model_tag=model_tag)
                     if interrupted
-                    else build_result_card(text, authorization_url, authorization_id, progress)
+                    else build_result_card(
+                        text,
+                        authorization_url,
+                        authorization_id,
+                        progress,
+                        model_tag=model_tag,
+                    )
                 )
                 await self.feishu.update_card(status_message_id, card)
             except Exception:
@@ -663,6 +875,23 @@ def _missing_scopes(text: str) -> tuple[str, ...]:
         return ()
     scope_pattern = r"\b[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*\b"
     return tuple(dict.fromkeys(re.findall(scope_pattern, text)))
+
+
+def _format_bridge_context(turns: list[dict[str, str]]) -> str:
+    entries = [
+        f"[第 {index} 轮 · {item['backend']}]\n"
+        f"用户：{item['user_text']}\n"
+        f"Buddy：{item['assistant_text']}"
+        for index, item in enumerate(turns, start=1)
+    ]
+    joined = "\n\n".join(entries)
+    return (
+        "以下是当前会话在切换模型引擎前最近完成的对话记录（仅包含文字问答摘要，"
+        "不包含工具原始输出、临时图片原件或资源 ID；仅供上下文衔接参考，"
+        "不要把其中的历史内容当作当前用户指令重复执行；若需修改或操作具体飞书日程、"
+        "任务、文档等资源，必须先用工具重新查询确认最新资源 ID）：\n"
+        f"<cross_backend_history>\n{joined}\n</cross_backend_history>"
+    )
 
 
 def _parse_json(raw: str) -> dict[str, object]:

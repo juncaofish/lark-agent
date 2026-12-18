@@ -103,6 +103,33 @@ class Repository:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS agy_sessions (
+                    chat_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL UNIQUE,
+                    turn_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS chat_model_preferences (
+                    chat_id TEXT PRIMARY KEY,
+                    backend TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS chat_bridge_turns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id TEXT NOT NULL,
+                    backend TEXT NOT NULL,
+                    user_text TEXT NOT NULL,
+                    assistant_text TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS chat_backend_cursors (
+                    chat_id TEXT NOT NULL,
+                    backend TEXT NOT NULL,
+                    last_turn_id INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (chat_id, backend)
+                );
                 CREATE TABLE IF NOT EXISTS user_chats (
                     user_id TEXT PRIMARY KEY,
                     chat_id TEXT NOT NULL,
@@ -416,6 +443,162 @@ class Repository:
             ).fetchone()
             connection.execute("DELETE FROM codex_sessions WHERE chat_id = ?", (chat_id,))
         return str(row[0]) if row else None
+
+    def get_agy_session(self, chat_id: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT session_id FROM agy_sessions WHERE chat_id = ?", (chat_id,)
+            ).fetchone()
+        return str(row[0]) if row else None
+
+    def save_agy_session(self, chat_id: str, session_id: str) -> None:
+        now = _now().isoformat()
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO agy_sessions
+                (chat_id, session_id, turn_count, created_at, updated_at)
+                VALUES (?, ?, 0, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    session_id = excluded.session_id,
+                    turn_count = 0,
+                    updated_at = excluded.updated_at""",
+                (chat_id, session_id, now, now),
+            )
+
+    def record_agy_turn(self, chat_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """UPDATE agy_sessions
+                SET turn_count = turn_count + 1, updated_at = ?
+                WHERE chat_id = ?""",
+                (_now().isoformat(), chat_id),
+            )
+
+    def delete_agy_session(self, chat_id: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT session_id FROM agy_sessions WHERE chat_id = ?", (chat_id,)
+            ).fetchone()
+            connection.execute("DELETE FROM agy_sessions WHERE chat_id = ?", (chat_id,))
+        return str(row[0]) if row else None
+
+    def get_chat_model_preference(self, chat_id: str) -> tuple[str, str] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT backend, model FROM chat_model_preferences WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return str(row[0]), str(row[1])
+
+    def save_chat_model_preference(self, chat_id: str, backend: str, model: str) -> None:
+        now = _now().isoformat()
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO chat_model_preferences
+                (chat_id, backend, model, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    backend = excluded.backend,
+                    model = excluded.model,
+                    updated_at = excluded.updated_at""",
+                (chat_id, backend, model, now),
+            )
+
+    def delete_chat_model_preference(self, chat_id: str) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM chat_model_preferences WHERE chat_id = ?",
+                (chat_id,),
+            )
+        return cursor.rowcount > 0
+
+    def record_bridge_turn(
+        self,
+        chat_id: str,
+        backend: str,
+        user_text: str,
+        assistant_text: str,
+    ) -> int:
+        clean_user = user_text.strip()
+        clean_assistant = assistant_text.strip()
+        if not clean_user or not clean_assistant:
+            return 0
+        now = _now().isoformat()
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """INSERT INTO chat_bridge_turns
+                (chat_id, backend, user_text, assistant_text, created_at)
+                VALUES (?, ?, ?, ?, ?)""",
+                (chat_id, backend, clean_user, clean_assistant, now),
+            )
+            turn_id = int(cursor.lastrowid or 0)
+            connection.execute(
+                """INSERT INTO chat_backend_cursors (chat_id, backend, last_turn_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(chat_id, backend) DO UPDATE SET
+                    last_turn_id = excluded.last_turn_id""",
+                (chat_id, backend, turn_id),
+            )
+        return turn_id
+
+    def get_unsynced_bridge_turns(
+        self,
+        chat_id: str,
+        target_backend: str,
+        *,
+        max_turns: int = 6,
+        max_chars: int = 5000,
+    ) -> list[dict[str, str]]:
+        with self._connect() as connection:
+            cursor_row = connection.execute(
+                """SELECT last_turn_id FROM chat_backend_cursors
+                WHERE chat_id = ? AND backend = ?""",
+                (chat_id, target_backend),
+            ).fetchone()
+            last_turn_id = int(cursor_row[0]) if cursor_row else 0
+            rows = connection.execute(
+                """SELECT id, backend, user_text, assistant_text
+                FROM chat_bridge_turns
+                WHERE chat_id = ? AND id > ? AND backend != ?
+                ORDER BY id DESC
+                LIMIT ?""",
+                (chat_id, last_turn_id, target_backend, max_turns),
+            ).fetchall()
+        selected: list[dict[str, str]] = []
+        used_chars = 0
+        for turn_id, backend, user_text, assistant_text in rows:
+            u_str = str(user_text)
+            a_str = str(assistant_text)
+            if len(u_str) > 1200:
+                u_str = u_str[:1200] + "…[已截断]"
+            if len(a_str) > 1800:
+                a_str = a_str[:1800] + "…[已截断]"
+            entry_len = len(u_str) + len(a_str)
+            if selected and used_chars + entry_len > max_chars:
+                break
+            selected.append(
+                {
+                    "id": str(turn_id),
+                    "backend": str(backend),
+                    "user_text": u_str,
+                    "assistant_text": a_str,
+                }
+            )
+            used_chars += entry_len
+        selected.reverse()
+        return selected
+
+    def clear_bridge_turns(self, chat_id: str) -> bool:
+        with self._connect() as connection:
+            c1 = connection.execute(
+                "DELETE FROM chat_bridge_turns WHERE chat_id = ?", (chat_id,)
+            )
+            c2 = connection.execute(
+                "DELETE FROM chat_backend_cursors WHERE chat_id = ?", (chat_id,)
+            )
+        return (c1.rowcount + c2.rowcount) > 0
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=5)

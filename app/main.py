@@ -10,6 +10,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, status
 from app.config import Settings, get_settings
 from app.container import get_codex_agent, get_repository, get_service
 from app.models import CardActionEvent, MenuEvent, MessageEvent
+from app.services.agent_router import AgentRouter
 from app.services.application import GatewayService
 from app.services.codex_agent import CodexAgent
 
@@ -34,7 +35,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Lark CLI Gateway", version="0.1.0", lifespan=lifespan)
 SettingsDependency = Annotated[Settings, Depends(get_settings)]
-CodexDependency = Annotated[CodexAgent, Depends(get_codex_agent)]
+CodexDependency = Annotated[CodexAgent | AgentRouter, Depends(get_codex_agent)]
 ServiceDependency = Annotated[GatewayService, Depends(get_service)]
 
 
@@ -64,6 +65,7 @@ def readiness(settings: SettingsDependency, codex: CodexDependency) -> dict[str,
         "database": settings.database_path.exists(),
         "worker": worker_ready,
         "codex_app_server": codex.is_ready,
+        "agent_backend": settings.agent_backend,
         "heartbeat_age_seconds": round(heartbeat_age, 1) if heartbeat_age is not None else None,
     }
     if not all(
