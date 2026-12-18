@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     )
     lark_identity: str = "user"
     lark_profile: str = ""
+    agent_backend: str = "codex"
     codex_model: str = "gpt-5.6-sol"
     codex_reasoning_effort: str = "low"
     codex_sandbox: str = "danger-full-access"
@@ -44,6 +45,8 @@ class Settings(BaseSettings):
     codex_max_concurrent: int = Field(default=5, ge=1, le=5)
     codex_agent_dir: Path = Path("agent")
     codex_disable_mcp_servers: bool = True
+    agy_bin: str = "agy"
+    agy_model: str = "gemini-4-carbon-medium"
     internal_events_url: str = "http://127.0.0.1:20020/internal/events"
     internal_card_actions_url: str = "http://127.0.0.1:20020/internal/card-actions"
     internal_menu_actions_url: str = "http://127.0.0.1:20020/internal/menu-actions"
@@ -94,6 +97,13 @@ class Settings(BaseSettings):
     def validate_identity(cls, value: str) -> str:
         if value not in {"user", "bot"}:
             raise ValueError("must be user or bot")
+        return value
+
+    @field_validator("agent_backend")
+    @classmethod
+    def validate_agent_backend(cls, value: str) -> str:
+        if value not in {"codex", "agy"}:
+            raise ValueError("must be codex or agy")
         return value
 
     @field_validator("auto_update_remote", "auto_update_branch")

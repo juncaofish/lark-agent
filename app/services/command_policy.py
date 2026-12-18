@@ -1,5 +1,8 @@
+import re
 import shlex
 from dataclasses import dataclass
+
+_MODEL_ARG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._-]{0,80}$")
 
 
 class PolicyError(ValueError):
@@ -55,6 +58,11 @@ def parse_input(
         f"{prefix} {command}" for command in stop_commands
     } or text in {f"/{prefix} {command}" for command in stop_commands}:
         return ParsedInput("stop")
+    model_commands = {"模型", "切换模型", "model", "models"}
+    if text in model_commands or text in {
+        f"{prefix} {command}" for command in model_commands
+    } or text in {f"/{prefix} {command}" for command in model_commands}:
+        return ParsedInput("model")
 
     approval_parts = text.split()
     if (
@@ -72,6 +80,12 @@ def parse_input(
         if require_prefix:
             return None
         body = text
+    model_parts = body.split()
+    if len(model_parts) == 2:
+        cmd_word, arg = model_parts
+        valid_arg = bool(_MODEL_ARG_RE.fullmatch(arg)) or arg in {"默认", "重置"}
+        if valid_arg and cmd_word in {"model", "模型", "切换模型"}:
+            return ParsedInput("model", query=arg)
     try:
         argv = tuple(shlex.split(body))
     except ValueError as exc:

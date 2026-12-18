@@ -4,6 +4,7 @@ import json
 import re
 import shlex
 
+from app.services.model_catalog import ModelOption
 from app.services.progress import ProgressState
 
 _BARE_FEISHU_DOCUMENT_URL = re.compile(
@@ -18,6 +19,7 @@ def build_progress_card(
     elapsed_seconds: int = 0,
     request_message_id: str = "",
     progress: ProgressState | None = None,
+    model_tag: str = "",
 ) -> dict[str, object]:
     elapsed_seconds = max(0, elapsed_seconds)
     hours, remainder = divmod(elapsed_seconds, 3600)
@@ -34,6 +36,7 @@ def build_progress_card(
         else (
             "正在处理工具调用" if progress and progress.calls else "任务已接收，正在准备执行步骤"
         ),
+        extra_tag=model_tag,
     )
     if progress and progress.calls:
         _append_activity(card, progress)
@@ -64,6 +67,7 @@ def build_result_card(
     authorization_url: str = "",
     authorization_id: str = "",
     progress: ProgressState | None = None,
+    model_tag: str = "",
 ) -> dict[str, object]:
     card = _card(
         title="Buddy 回复",
@@ -73,6 +77,7 @@ def build_result_card(
         foreground="green",
         focus=None,
         details=_safe_markdown(text),
+        extra_tag=model_tag,
     )
     if progress and progress.calls:
         _append_activity(card, progress, finished=True)
@@ -111,7 +116,9 @@ def build_result_card(
 
 
 def build_interrupted_card(
-    text: str = "任务已中断。", progress: ProgressState | None = None
+    text: str = "任务已中断。",
+    progress: ProgressState | None = None,
+    model_tag: str = "",
 ) -> dict[str, object]:
     card = _card(
         title="Buddy 已停止",
@@ -121,6 +128,7 @@ def build_interrupted_card(
         foreground="grey",
         focus=None,
         details=_safe_markdown(text),
+        extra_tag=model_tag,
     )
     if progress and progress.calls:
         _append_activity(card, progress, finished=True)
@@ -138,6 +146,78 @@ def build_new_session_card() -> dict[str, object]:
         focus=None,
         details="上下文已清空，下一条消息将从全新会话开始。",
     )
+
+
+def build_model_card(
+    active: ModelOption,
+    options: tuple[ModelOption, ...],
+    *,
+    is_custom: bool = False,
+    switched: bool = False,
+    notice: str = "",
+) -> dict[str, object]:
+    scope = "会话自定义" if is_custom else "全局默认"
+    prefix = f"{_safe_markdown(notice)}\n\n" if notice else ""
+    details = (
+        f"{prefix}点击下方按钮立即切换当前会话的后端与模型"
+        "（同后端切模型共享完整上下文，跨后端自动桥接最近对话记录）。\n"
+        "也可直接发送：`model agy`、`model codex`、`model <模型ID>` 或 `model default`。"
+    )
+    card = _card(
+        title="Buddy 模型切换",
+        tag="已切换" if switched else "模型配置",
+        template="green" if switched else "blue",
+        background="green-50" if switched else "blue-50",
+        foreground="green" if switched else "blue",
+        focus=f"当前生效：{active.label}（{scope}）",
+        details=details,
+        extra_tag=active.short_label,
+    )
+    elements: list[dict[str, object]] = card["body"]["elements"]  # type: ignore[index,assignment]
+    for index, option in enumerate(options):
+        selected = option.backend == active.backend and option.model == active.model
+        button_text = option.button_label or option.label
+        elements.append(
+            {
+                "tag": "button",
+                "element_id": f"mdl_{index}",
+                "text": {
+                    "tag": "plain_text",
+                    "content": f"✓ {button_text}" if selected else button_text,
+                },
+                "type": "primary_filled" if selected else "default",
+                "width": "fill",
+                "behaviors": [
+                    {
+                        "type": "callback",
+                        "value": {
+                            "action": "select_model",
+                            "model_key": option.key,
+                        },
+                    }
+                ],
+            }
+        )
+    if is_custom:
+        elements.append(
+            {
+                "tag": "button",
+                "element_id": "mdl_default",
+                "text": {"tag": "plain_text", "content": "恢复全局默认"},
+                "type": "default",
+                "width": "fill",
+                "behaviors": [
+                    {
+                        "type": "callback",
+                        "value": {
+                            "action": "select_model",
+                            "model_key": "default",
+                        },
+                    }
+                ],
+            }
+        )
+    return card
 
 
 def _append_activity(
@@ -264,6 +344,7 @@ def _card(
     foreground: str,
     focus: str | None,
     details: str,
+    extra_tag: str = "",
 ) -> dict[str, object]:
     elements: list[dict[str, object]] = []
     if focus is not None:
@@ -289,6 +370,21 @@ def _card(
             }
         )
     elements.append({"tag": "markdown", "content": details})
+    text_tags: list[dict[str, object]] = [
+        {
+            "tag": "text_tag",
+            "text": {"tag": "plain_text", "content": tag},
+            "color": template,
+        }
+    ]
+    if extra_tag:
+        text_tags.append(
+            {
+                "tag": "text_tag",
+                "text": {"tag": "plain_text", "content": extra_tag},
+                "color": "neutral",
+            }
+        )
 
     return {
         "schema": "2.0",
@@ -301,13 +397,7 @@ def _card(
             "title": {"tag": "plain_text", "content": title},
             "template": template,
             "icon": {"tag": "standard_icon", "token": "ai-common_colorful"},
-            "text_tag_list": [
-                {
-                    "tag": "text_tag",
-                    "text": {"tag": "plain_text", "content": tag},
-                    "color": template,
-                }
-            ],
+            "text_tag_list": text_tags,
         },
         "body": {
             "direction": "vertical",

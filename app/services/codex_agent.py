@@ -87,6 +87,7 @@ class CodexAgent:
         request_id: str = "",
         on_progress: ProgressCallback | None = None,
         image_paths: tuple[Path, ...] = (),
+        model: str | None = None,
     ) -> AgentResult:
         queued_at = time.monotonic()
         async with self._chat_locks.setdefault(chat_id, asyncio.Lock()), self._semaphore:
@@ -103,7 +104,7 @@ class CodexAgent:
                     await self._interrupt_active(active)
 
             try:
-                thread_id = await self._get_or_create_thread(chat_id)
+                thread_id = await self._get_or_create_thread(chat_id, model=model)
                 logger.info(
                     "codex_turn_start chat_id=%s thread_id=%s queue_ms=%s",
                     chat_id,
@@ -117,13 +118,16 @@ class CodexAgent:
                     turn_input.append(
                         {"type": "localImage", "path": str(image_path.resolve())}
                     )
+                turn_params: dict[str, object] = {
+                    "threadId": thread_id,
+                    "input": turn_input,
+                    "effort": self.settings.codex_reasoning_effort,
+                    "outputSchema": self._output_schema,
+                }
+                if model and model != self.settings.codex_model:
+                    turn_params["model"] = model
                 outcome = await self.app_server.start_turn(
-                    {
-                        "threadId": thread_id,
-                        "input": turn_input,
-                        "effort": self.settings.codex_reasoning_effort,
-                        "outputSchema": self._output_schema,
-                    },
+                    turn_params,
                     timeout=self.settings.codex_timeout_seconds,
                     on_progress=on_progress,
                     on_started=turn_started,
@@ -217,7 +221,8 @@ class CodexAgent:
         if discarded:
             self._loaded_threads.discard(discarded)
 
-    async def _get_or_create_thread(self, chat_id: str) -> str:
+    async def _get_or_create_thread(self, chat_id: str, model: str | None = None) -> str:
+        target_model = model or self.settings.codex_model
         await self.app_server.start()
         thread_id = await asyncio.to_thread(self.repository.get_codex_thread, chat_id)
         if thread_id and thread_id not in self._loaded_threads:
@@ -226,7 +231,7 @@ class CodexAgent:
                     "thread/resume",
                     {
                         "threadId": thread_id,
-                        "model": self.settings.codex_model,
+                        "model": target_model,
                         "cwd": str(self.settings.codex_agent_dir.resolve()),
                         "approvalPolicy": "never",
                         "sandbox": self.settings.codex_sandbox,
@@ -250,7 +255,7 @@ class CodexAgent:
             response = await self.app_server.request(
                 "thread/start",
                 {
-                    "model": self.settings.codex_model,
+                    "model": target_model,
                     "cwd": str(self.settings.codex_agent_dir.resolve()),
                     "approvalPolicy": "never",
                     "sandbox": self.settings.codex_sandbox,
