@@ -88,6 +88,7 @@ class CodexAgent:
         on_progress: ProgressCallback | None = None,
         image_paths: tuple[Path, ...] = (),
         model: str | None = None,
+        chat_type: str = "",
     ) -> AgentResult:
         queued_at = time.monotonic()
         async with self._chat_locks.setdefault(chat_id, asyncio.Lock()), self._semaphore:
@@ -112,7 +113,15 @@ class CodexAgent:
                     queue_ms,
                 )
                 turn_input: list[dict[str, object]] = [
-                    {"type": "text", "text": self._build_prompt(request)}
+                    {
+                        "type": "text",
+                        "text": self._build_prompt(
+                            request,
+                            chat_id=chat_id,
+                            chat_type=chat_type,
+                            request_id=request_id,
+                        ),
+                    }
                 ]
                 for image_path in image_paths:
                     turn_input.append(
@@ -319,15 +328,41 @@ class CodexAgent:
             exit_code=exit_code,
             duration_ms=round((time.monotonic() - started) * 1000),
         )
-    def _build_prompt(self, request: str) -> str:
-        return f"""处理下面这条来自已授权飞书用户的请求。
+    def _build_prompt(
+        self,
+        request: str,
+        *,
+        chat_id: str = "",
+        chat_type: str = "",
+        request_id: str = "",
+    ) -> str:
+        context_section = _format_chat_context(
+            chat_id=chat_id, chat_type=chat_type, request_id=request_id
+        )
+        return (
+            "处理下面这条来自已授权飞书用户的请求。\n"
+            f"{context_section}\n"
+            "<feishu_user_request>\n"
+            f"{request}\n"
+            "</feishu_user_request>\n\n"
+            f"当前固定 lark-cli profile 是 {self.settings.lark_profile!r}，默认执行身份是\n"
+            f"{self.settings.lark_identity!r}。遵循开发者指令中的所有约束。"
+            "最终只返回 schema 要求的 JSON。"
+        )
 
-<feishu_user_request>
-{request}
-</feishu_user_request>
 
-当前固定 lark-cli profile 是 {self.settings.lark_profile!r}，默认执行身份是
-{self.settings.lark_identity!r}。遵循开发者指令中的所有约束。最终只返回 schema 要求的 JSON。"""
+def _format_chat_context(
+    *, chat_id: str = "", chat_type: str = "", request_id: str = ""
+) -> str:
+    if not chat_type:
+        return ""
+    lines = [f"chat_type: {chat_type}"]
+    if chat_id:
+        lines.append(f"chat_id: {chat_id}")
+    if request_id:
+        lines.append(f"trigger_message_id: {request_id}")
+    joined = "\n".join(lines)
+    return f"\n<feishu_chat_context>\n{joined}\n</feishu_chat_context>\n"
 
 
 def _classify_app_server_error(error: str) -> tuple[str, str]:

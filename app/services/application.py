@@ -248,6 +248,7 @@ class GatewayService:
             event.sender_id,
             "user",
             event.content,
+            event.chat_type,
         )
         if parsed is not None and parsed.kind == "stop":
             interrupted = await self.codex.interrupt(event.chat_id)
@@ -259,18 +260,18 @@ class GatewayService:
                 (self.settings.working_reaction, self.settings.secondary_working_reaction)
             )
         )
-        added_reactions = await asyncio.gather(
+        reaction_ids = await asyncio.gather(
             *(self._add_reaction(event.message_id, value) for value in reaction_types),
-            self._add_reaction(event.message_id, "CheckMark"),
         )
-        reaction_ids = added_reactions[: len(reaction_types)]
+        finished = False
         try:
             if event.message_type != "text":
-                await self._run_attachment_message(event)
+                finished = await self._run_attachment_message(event)
                 return
             assert parsed is not None
             if parsed.kind == "help":
                 await self.feishu.reply_text(event.message_id, HELP_TEXT)
+                finished = True
                 return
             if parsed.kind == "status":
                 stats = await asyncio.to_thread(self.repository.stats)
@@ -282,9 +283,11 @@ class GatewayService:
                     f"已处理消息：{stats['processed_messages']}\n"
                     f"已执行命令：{stats['executions']}",
                 )
+                finished = True
                 return
             if parsed.kind == "model":
                 await self._handle_model_command(event, parsed.query)
+                finished = True
                 return
             if parsed.kind == "confirm":
                 argv = await asyncio.to_thread(
@@ -294,8 +297,10 @@ class GatewayService:
                     await self.feishu.reply_text(
                         event.message_id, "确认 token 无效、已过期或已使用。"
                     )
+                    finished = True
                     return
                 await self._execute_and_reply(event, (*argv, "--yes"), allow_approval=False)
+                finished = True
                 return
             if parsed.kind == "reset":
                 reset = await self._reset_chat_context(event.chat_id)
@@ -305,27 +310,32 @@ class GatewayService:
                     else "当前会话还没有 Buddy 上下文。"
                 )
                 await self.feishu.reply_text(event.message_id, message)
+                finished = True
                 return
             if parsed.kind == "agent":
-                await self._run_agent_and_reply(event, parsed.query)
+                finished = await self._run_agent_and_reply(event, parsed.query)
                 return
             await self._execute_and_reply(event, parsed.argv, allow_approval=True)
+            finished = True
         finally:
+            finish_tasks = []
             if self.settings.remove_working_reaction_on_finish:
-                await asyncio.gather(
-                    *(
-                        self._remove_working_reaction(event.message_id, reaction_id)
-                        for reaction_id in reaction_ids
-                        if reaction_id
-                    )
+                finish_tasks.extend(
+                    self._remove_working_reaction(event.message_id, reaction_id)
+                    for reaction_id in reaction_ids
+                    if reaction_id
                 )
+            if finished:
+                finish_tasks.append(self._add_reaction(event.message_id, "CheckMark"))
+            if finish_tasks:
+                await asyncio.gather(*finish_tasks)
 
-    async def _run_attachment_message(self, event: MessageEvent) -> None:
+    async def _run_attachment_message(self, event: MessageEvent) -> bool:
         try:
             text, images, files = parse_attachments(event.message_type, event.content)
         except ValueError:
             await self._reply_attachment_error(event.message_id, "无法识别消息内容，请重新发送。")
-            return
+            return True
 
         with TemporaryDirectory(prefix="lark-message-", dir="/tmp") as tmp:
             directory = Path(tmp)
@@ -348,7 +358,7 @@ class GatewayService:
                 await self._reply_attachment_error(
                     event.message_id, "附件下载失败，请检查机器人资源读取权限后重试。"
                 )
-                return
+                return True
 
             if event.message_type == "image":
                 query = "请分析用户发送的这张图片，并直接说明图片中的内容。"
@@ -361,7 +371,9 @@ class GatewayService:
                 )
             else:
                 query = f"请结合用户发送的文字和图片处理请求。\n\n{text}"
-            await self._run_agent_and_reply(event, query, image_paths=tuple(image_paths))
+            return await self._run_agent_and_reply(
+                event, query, image_paths=tuple(image_paths)
+            )
 
     async def _reply_attachment_error(self, message_id: str, text: str) -> None:
         reply_id = await self.feishu.reply_text(message_id, text)
@@ -518,7 +530,7 @@ class GatewayService:
 
     async def _run_agent_and_reply(
         self, event: MessageEvent, query: str, image_paths: tuple[Path, ...] = ()
-    ) -> None:
+    ) -> bool:
         active_option, is_custom = await self._chat_model_selection(event.chat_id)
         model_tag = (
             active_option.short_label
@@ -553,7 +565,13 @@ class GatewayService:
                     event.chat_id,
                     active_option.backend,
                 ),
-                asyncio.to_thread(self.memory.search_context, event.sender_id, raw_query),
+                asyncio.to_thread(
+                    self.memory.search_context,
+                    event.sender_id,
+                    raw_query,
+                    chat_id=event.chat_id,
+                    chat_type=event.chat_type,
+                ),
             )
             if unsynced_turns:
                 query = f"{query}\n\n{_format_bridge_context(unsynced_turns)}"
@@ -569,6 +587,7 @@ class GatewayService:
                 request_id=event.message_id,
                 on_progress=update_status,
                 image_paths=image_paths,
+                chat_type=event.chat_type,
             )
         finally:
             if progress_task:
@@ -589,6 +608,7 @@ class GatewayService:
             event.sender_id,
             "assistant",
             result.message,
+            event.chat_type,
         )
         await asyncio.to_thread(
             self.repository.record_execution,
@@ -611,7 +631,7 @@ class GatewayService:
                     progress=progress,
                     model_tag=model_tag,
                 )
-                return
+                return True
             token = await asyncio.to_thread(
                 self.repository.create_approval,
                 event.sender_id,
@@ -630,7 +650,7 @@ class GatewayService:
                 progress=progress,
                 model_tag=model_tag,
             )
-            return
+            return True
         interrupted = result.status == "interrupted"
         if interrupted:
             reactions: tuple[str, ...] = ()
@@ -650,6 +670,7 @@ class GatewayService:
             progress=progress,
             model_tag=model_tag,
         )
+        return not interrupted
 
     async def _stream_status(
         self,
@@ -864,14 +885,32 @@ def _cli_error(result: CommandResult) -> str:
     return result.stderr[-2000:]
 
 
+_BOT_PERMISSION_MARKERS = (
+    "开发者后台",
+    "应用权限",
+    "机器人权限",
+    "bot 身份",
+    "应用身份",
+    "[identity: bot]",
+    "tenant_access_token",
+    "--as bot",
+    "open.feishu.cn/app/",
+)
+
+
 def _missing_scopes(text: str) -> tuple[str, ...]:
     payload = _parse_json(text)
     error = payload.get("error", {}) if payload else {}
     if isinstance(error, dict) and error.get("subtype") == "missing_scopes":
+        if error.get("identity") == "bot" or payload.get("identity") == "bot":
+            return ()
         scopes = error.get("missing_scopes")
         if isinstance(scopes, list):
             return tuple(scope for scope in scopes if isinstance(scope, str) and scope)
-    if not any(marker in text.lower() for marker in ("permission", "scope", "权限", "无权限")):
+    lowered = text.lower()
+    if any(marker in lowered for marker in _BOT_PERMISSION_MARKERS):
+        return ()
+    if not any(marker in lowered for marker in ("permission", "scope", "权限", "无权限")):
         return ()
     scope_pattern = r"\b[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*\b"
     return tuple(dict.fromkeys(re.findall(scope_pattern, text)))

@@ -12,6 +12,7 @@ from app.config import Settings
 from app.database import Repository
 from app.models import AgentResult
 from app.services.agy_acp_server import AgyAcpServer
+from app.services.codex_agent import _format_chat_context
 from app.services.codex_app_server import (
     AppServerError,
     ProgressCallback,
@@ -95,6 +96,7 @@ class AgyAgent:
         on_progress: ProgressCallback | None = None,
         image_paths: tuple[Path, ...] = (),
         model: str | None = None,
+        chat_type: str = "",
     ) -> AgentResult:
         target_model = model or self.settings.agy_model
         queued_at = time.monotonic()
@@ -121,7 +123,15 @@ class AgyAgent:
                     queue_ms,
                 )
                 prompt_blocks: list[dict[str, object]] = [
-                    {"type": "text", "text": self._build_prompt(request)}
+                    {
+                        "type": "text",
+                        "text": self._build_prompt(
+                            request,
+                            chat_id=chat_id,
+                            chat_type=chat_type,
+                            request_id=request_id,
+                        ),
+                    }
                 ]
                 for image_path in image_paths:
                     prompt_blocks.append(_encode_image_block(image_path))
@@ -302,18 +312,30 @@ class AgyAgent:
             duration_ms=round((time.monotonic() - started) * 1000),
         )
 
-    def _build_prompt(self, request: str) -> str:
-        return f"""处理下面这条来自已授权飞书用户的请求。
-
-<feishu_user_request>
-{request}
-</feishu_user_request>
-
-当前固定 lark-cli profile 是 {self.settings.lark_profile!r}，默认执行身份是
-{self.settings.lark_identity!r}。遵循开发者指令中的所有约束。
-最终必须只输出一个合法 JSON 对象（不要用 Markdown 代码围栏包裹），严格包含以下三个字段：
-{{"status": "completed" | "confirmation_required" | "refused" | "failed",
-  "message": "给用户的中文回复", "confirmation_argv": []}}"""
+    def _build_prompt(
+        self,
+        request: str,
+        *,
+        chat_id: str = "",
+        chat_type: str = "",
+        request_id: str = "",
+    ) -> str:
+        context_section = _format_chat_context(
+            chat_id=chat_id, chat_type=chat_type, request_id=request_id
+        )
+        return (
+            "处理下面这条来自已授权飞书用户的请求。\n"
+            f"{context_section}\n"
+            "<feishu_user_request>\n"
+            f"{request}\n"
+            "</feishu_user_request>\n\n"
+            f"当前固定 lark-cli profile 是 {self.settings.lark_profile!r}，默认执行身份是\n"
+            f"{self.settings.lark_identity!r}。遵循开发者指令中的所有约束。\n"
+            "最终必须只输出一个合法 JSON 对象（不要用 Markdown 代码围栏包裹），"
+            "严格包含以下三个字段：\n"
+            '{"status": "completed" | "confirmation_required" | "refused" | "failed",\n'
+            '  "message": "给用户的中文回复", "confirmation_argv": []}'
+        )
 
 
 def _extract_json_envelope(raw: str) -> dict[str, object] | None:
