@@ -92,6 +92,7 @@ class FakeCodex:
     def __init__(self, result: AgentResult | None = None):
         self.result = result or AgentResult("completed", "已完成")
         self.calls: list[str] = []
+        self.chat_contexts: list[tuple[str, str, str]] = []
         self.image_paths: list[tuple[Path, ...]] = []
         self.interrupts: list[tuple[str, str]] = []
         self.resets: list[str] = []
@@ -104,8 +105,9 @@ class FakeCodex:
         request_id: str = "",
         on_progress=None,
         image_paths: tuple[Path, ...] = (),
+        chat_type: str = "",
     ) -> AgentResult:
-        del chat_id, request_id
+        self.chat_contexts.append((chat_id, chat_type, request_id))
         self.calls.append(query)
         self.image_paths.append(image_paths)
         if on_progress:
@@ -295,9 +297,9 @@ async def test_natural_language_uses_codex(tmp_path: Path) -> None:
     assert feishu.reactions_added == [
         ("om_1", "OnIt"),
         ("om_1", "Coffee"),
-        ("om_1", "CheckMark"),
         ("card_1", "DONE"),
         ("card_1", "PARTY"),
+        ("om_1", "CheckMark"),
     ]
     assert feishu.reactions_removed == [
         ("om_1", "reaction_1"),
@@ -401,9 +403,9 @@ async def test_agent_falls_back_to_final_reply_when_status_edit_fails(tmp_path: 
     assert feishu.reactions_added == [
         ("om_1", "OnIt"),
         ("om_1", "Coffee"),
-        ("om_1", "CheckMark"),
         ("reply_1", "DONE"),
         ("reply_1", "PARTY"),
+        ("om_1", "CheckMark"),
     ]
     assert feishu.reactions_removed == [
         ("om_1", "reaction_1"),
@@ -636,6 +638,7 @@ async def test_interrupted_agent_uses_interrupted_card_without_reaction(
 
     assert feishu.card_updates[-1] == ("card_1", build_interrupted_card())
     assert all(message_id != "card_1" for message_id, _ in feishu.reactions_added)
+    assert ("om_1", "CheckMark") not in feishu.reactions_added
 
 
 async def test_pause_session_menu_interrupts_current_p2p_turn(tmp_path: Path) -> None:
@@ -764,7 +767,16 @@ async def test_structured_calls_survive_final_card(tmp_path: Path, status: str) 
     from app.services.progress import ToolActivity
 
     class ToolCodex(FakeCodex):
-        async def run(self, chat_id, query, request_id="", on_progress=None, image_paths=()):
+        async def run(
+            self,
+            chat_id,
+            query,
+            request_id="",
+            on_progress=None,
+            image_paths=(),
+            chat_type="",
+        ):
+            del chat_id, query, request_id, image_paths, chat_type
             on_progress(ToolActivity("call_1", "执行命令 · pwd", arguments="pwd"))
             if status == "completed":
                 on_progress(
@@ -840,3 +852,181 @@ async def test_partial_download_cleaned_and_unauthorized_files_ignored(tmp_path:
     assert "下载失败" in feishu.replies[0][1]
     assert not feishu.downloads[0].parent.exists()
     assert not codex.calls
+
+
+async def test_group_mention_passes_chat_context_to_agent(tmp_path: Path) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    runner = FakeRunner(CommandResult((), 0, "", "", 1))
+    feishu, codex = FakeFeishu(), FakeCodex(AgentResult("completed", "群聊结论如下"))
+    service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
+
+    group_msg = MessageEvent(
+        message_id="om_grp_1",
+        sender_id="ou_allowed",
+        chat_id="oc_group_1",
+        chat_type="group",
+        message_type="text",
+        content="@Buddy 总结一下刚才群里讨论的结论",
+        mentions=({"name": "Buddy"},),
+    )
+    await service.handle_message(group_msg)
+
+    assert codex.calls == ["总结一下刚才群里讨论的结论"]
+    assert codex.chat_contexts == [("oc_group_1", "group", "om_grp_1")]
+
+
+async def test_bot_console_permission_failure_skips_user_oauth_button(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    runner = FakeRunner(
+        CommandResult((), 0, "", "", 1),
+        CommandResult(
+            ("auth", "login"),
+            0,
+            json.dumps(
+                {
+                    "verification_url": "https://accounts.feishu.cn/authorize",
+                    "device_code": "device-code",
+                }
+            ),
+            "",
+            10,
+        ),
+    )
+    feishu = FakeFeishu()
+    codex = FakeCodex(
+        AgentResult(
+            "failed",
+            "机器人缺少应用权限 im:message:readonly 与 im:chat:readonly，"
+            "请前往飞书开发者后台开通并发布新版本。",
+            exit_code=1,
+        )
+    )
+    service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
+
+    await service.handle_message(
+        MessageEvent(
+            message_id="om_grp_2",
+            sender_id="ou_allowed",
+            chat_id="oc_group_1",
+            chat_type="group",
+            message_type="text",
+            content="@Buddy 看看群历史",
+            mentions=({"name": "Buddy"},),
+        )
+    )
+
+    assert runner.calls == []
+    elements = feishu.card_updates[-1][1]["body"]["elements"]  # type: ignore[index]
+    assert all(item.get("element_id") != "authorize_user" for item in elements)
+
+
+async def test_group_chat_isolates_memory_from_personal_p2p_and_other_groups(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    repository.save_memory_document(
+        "2026-12-22",
+        "ou_allowed",
+        "personal-plan",
+        "个人计划",
+        "2026-12-22/ou_allowed-personal-plan.md",
+        "# 个人计划\n\n私密年度预算规划",
+    )
+    repository.save_memory_document(
+        "2026-12-22",
+        "group:oc_group_a",
+        "group-a-plan",
+        "A群计划",
+        "2026-12-22/group-oc_group_a-group-a-plan.md",
+        "# A群计划\n\nA群年度预算里程碑",
+    )
+    repository.save_memory_document(
+        "2026-12-22",
+        "group:oc_group_b",
+        "group-b-plan",
+        "B群计划",
+        "2026-12-22/group-oc_group_b-group-b-plan.md",
+        "# B群计划\n\nB群年度预算采购单",
+    )
+    runner = FakeRunner(CommandResult((), 0, "", "", 1))
+    feishu, codex = FakeFeishu(), FakeCodex(AgentResult("completed", "好的"))
+    service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
+
+    # 1. Group A query only injects Group A memory, never personal P2P or Group B
+    await service.handle_message(
+        MessageEvent(
+            message_id="om_ga",
+            sender_id="ou_allowed",
+            chat_id="oc_group_a",
+            chat_type="group",
+            message_type="text",
+            content="@Buddy 查一下年度预算",
+            mentions=({"name": "Buddy"},),
+        )
+    )
+    assert "A群年度预算里程碑" in codex.calls[-1]
+    assert "私密年度预算规划" not in codex.calls[-1]
+    assert "B群年度预算采购单" not in codex.calls[-1]
+
+    # 2. P2P query only injects personal P2P memory, never Group A or Group B
+    await service.handle_message(
+        MessageEvent(
+            message_id="om_p2p",
+            sender_id="ou_allowed",
+            chat_id="oc_p2p_1",
+            chat_type="p2p",
+            message_type="text",
+            content="查一下年度预算",
+        )
+    )
+    assert "私密年度预算规划" in codex.calls[-1]
+    assert "A群年度预算里程碑" not in codex.calls[-1]
+    assert "B群年度预算采购单" not in codex.calls[-1]
+
+    # 3. Conversation records carry distinct chat_type so tonight's summary stays split
+    start = datetime.now(UTC) - timedelta(minutes=1)
+    end = datetime.now(UTC) + timedelta(minutes=1)
+    p2p_records = repository.get_conversation_messages(
+        "ou_allowed", start, end, chat_type="p2p"
+    )
+    group_a_records = repository.get_group_conversation_messages("oc_group_a", start, end)
+    assert [r["chat_id"] for r in p2p_records] == ["oc_p2p_1", "oc_p2p_1"]
+    assert [r["chat_id"] for r in group_a_records] == ["oc_group_a", "oc_group_a"]
+
+
+async def test_checkmark_is_absent_while_working_and_added_on_completion(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    in_flight_reactions: list[tuple[str, str]] = []
+
+    class ObservingCodex(FakeCodex):
+        async def run(self, chat_id: str, query: str, **kwargs: object) -> AgentResult:
+            del chat_id, query, kwargs
+            in_flight_reactions.extend(feishu.reactions_added)
+            return AgentResult("completed", "处理完成")
+
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        ObservingCodex(),  # type: ignore[arg-type]
+    )
+
+    await service.handle_message(event("执行任务"))
+
+    assert in_flight_reactions == [("om_1", "OnIt"), ("om_1", "Coffee")]
+    assert feishu.reactions_removed == [("om_1", "reaction_1"), ("om_1", "reaction_2")]
+    assert feishu.reactions_added[-1] == ("om_1", "CheckMark")

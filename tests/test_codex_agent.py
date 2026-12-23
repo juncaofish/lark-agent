@@ -113,6 +113,29 @@ async def test_sends_local_image_as_turn_input(tmp_path: Path) -> None:
     ]
 
 
+async def test_includes_feishu_chat_context_when_chat_type_is_present(
+    tmp_path: Path,
+) -> None:
+    settings = make_settings(tmp_path)
+    repository = Repository(settings.database_path)
+    repository.initialize()
+    server = FakeAppServer()
+    agent = CodexAgent(settings, repository, server)  # type: ignore[arg-type]
+
+    await agent.run(
+        "oc_group_9",
+        "总结群里刚才的讨论",
+        request_id="om_trigger_9",
+        chat_type="group",
+    )
+
+    prompt_text = server.turn_params[0]["input"][0]["text"]  # type: ignore[index]
+    assert "<feishu_chat_context>" in prompt_text
+    assert "chat_type: group" in prompt_text
+    assert "chat_id: oc_group_9" in prompt_text
+    assert "trigger_message_id: om_trigger_9" in prompt_text
+
+
 async def test_resumes_persisted_thread_after_restart(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     repository = Repository(settings.database_path)

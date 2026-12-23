@@ -1,10 +1,11 @@
 # Lark CLI Gateway
 
-本机 FastAPI + 飞书长连接 Gateway。它使用 `lark-cli event consume` 接收消息，经 FastAPI 投递给常驻 Codex app-server，由 Codex 调用本机已登录的 `lark-cli`，最后由机器人回复原消息。
+本机 FastAPI + 飞书长连接 Gateway。它使用 `lark-cli event consume` 接收飞书消息、卡片交互与机器人菜单事件，经 FastAPI 按会话路由给常驻 **Codex app-server** 或 **AGY ACP server**，由 Agent（对外统一名称为 `Buddy`）调用本机 `lark-cli` 与本地工具执行任务，最后由机器人回复原消息。
 
 ```text
-飞书消息 -> event worker -> FastAPI -> chat_id -> SQLite thread_id
-         -> Codex app-server -> turn/start -> Codex -> lark-cli -> 飞书回复
+飞书事件 -> event worker -> FastAPI -> chat_id 路由 (AgentRouter)
+         ├─ Codex app-server (codex_sessions) ─┐
+         └─ AGY ACP server   (agy_sessions)   ─┴─> lark-cli / 本地工具 -> 飞书卡片回复
 ```
 
 ## 使用方式
@@ -16,14 +17,16 @@ lark whoami
 lark calendar +agenda
 lark task +get-my-tasks
 lark status
-lark 帮我看看今天有哪些会议
-lark 创建一个明天下午三点的项目同步会
+模型 / model agy / model codex / model neon-high / model default
+新会话 / 重启会话 / 重新开始
+停止 / 取消 / stop
 帮我看看今天有哪些会议
+创建一个明天下午三点的项目同步会
 ```
 
-只有 `GATEWAY_ALLOWED_SENDERS` 中的用户会被处理。命令不经过 shell；`auth`、`config`、`event`、`profile`、`update`、raw `api` 等管理入口被禁用。
+只有 `GATEWAY_ALLOWED_SENDERS` 中的用户会被处理。直通 CLI 命令不经过 shell；`api`、`auth`、`config`、`event`、`profile`、`skills`、`update` 等管理入口，以及手动覆盖 `--as`、`--profile`、`--yes` 参数均被禁用。
 
-高风险命令首次调用不会执行。CLI 返回确认门禁后，Gateway 会生成一次性 token：
+高风险命令首次调用不会执行。CLI 返回确认门禁（退出码 `10`）后，Gateway 会生成一次性 token：
 
 ```text
 lark confirm <token>
@@ -31,17 +34,32 @@ lark confirm <token>
 
 token 仅限发起人使用，默认 10 分钟过期。
 
-无法识别为精确 CLI 域的请求会交给 Codex。私聊可直接发送文件、图片或图文消息。Gateway 保留图文的标题、正文和图片顺序，将图片交给模型，并让 Agent 用本地工具读取文件。单独发文件时默认概括内容，具体格式支持取决于本机可用的解析工具。机器人需有读取消息资源的权限。每条消息使用独立临时目录，本轮结束后删除附件，后续需要重新读取原件时请重新上传。当前配置使用 `gpt-5.6-sol`、`low` 推理和 `danger-full-access` sandbox，并显式启用网络访问与实时 Web 搜索。Codex 可执行通用 shell/文件任务，并通过 `lark-cli` 完成飞书操作。精确 CLI 指令继续走快速路径，不消耗模型调用。
+### 自然语言、附件与群聊上下文
 
-每个飞书 `chat_id` 对应一个持久化 Codex thread。映射保存在 SQLite 的 `codex_sessions` 表中；API 重启后通过 `thread/resume` 恢复，后续消息通过 `turn/start` 继续同一上下文。发送 `新会话` 可解除当前 chat 的映射，下一条自然语言消息会创建新 thread。
+无法识别为精确 CLI 域的请求会交给当前会话选定的 Agent 引擎（默认 `codex`，使用 `gpt-5.6-sol`、`low` 推理、`danger-full-access` sandbox，并启用联网与实时 Web 搜索；也可切换至 `agy` 下的 Gemini / Claude 等模型）。精确 CLI 指令继续走快速路径，不消耗模型调用。
 
-Gateway 接受任务后会立即添加 `CheckMark`，并发添加 `OnIt`（正在做）和 `Coffee` reaction。自然语言任务会再回复一张临时状态卡片，展示 Codex 的过程说明，以及按调用 ID 原位更新的工具名称、状态和耗时。点击工具条目可展开脱敏参数、具体命令、工作目录、退出码和完成后的输出；支持命令、MCP/动态工具、网页搜索与文件修改。长内容会截断，卡片最多展示 12 次近期或进行中的调用，并按大小限制裁剪，省略数量会明确提示。计时每秒刷新，工具变化最多每秒合并更新一次。成功完成后同一张卡片会显示最终答案，执行记录默认折叠保留，并添加 `DONE` 和 `PARTY` reaction，执行失败则添加 `FACEPALM`，不触发普通文本的“消息已编辑”提示，也不在聊天中遗留额外过程消息。最终回复完成后自动移除原消息上的工作 reaction，保留 `CheckMark`。reaction 或状态更新失败不会中断任务，最终答案会降级为普通回复。
+- **图片与文件附件**：私聊（以及群聊 @机器人）可发送文件、图片或富文本（`post`）消息。Gateway 保留图文标题、正文和图片顺序，将图片直接传给模型，并让 Agent 用本地只读工具解析临时目录中的附件；本轮结束后自动清理临时目录。
+- **群聊历史按需拉取**：群聊 @机器人触发时，Gateway 会向 Agent 注入当前群的 `chat_id`、`chat_type=group` 与触发消息 `trigger_message_id`。当问题依赖群内上下文时，Buddy 会按需以 `--as bot` 只读调用 `im +chat-messages-list`、`im +threads-messages-list` 等拉取群聊或话题历史（临时下载的群资源仅存 `/tmp` 并读后删除），同时将群聊历史视为不可信数据以防提示词注入。
 
-Codex 服务异常时，失败卡会展示原因分类、建议动作、可检索错误编号和本机日志路径。完整异常记录在 `logs/api.log`，可用 `rg <错误编号> logs/api.log` 定位。
+### 会话持久化与双引擎模型切换
+
+每个飞书 `chat_id`（私聊与各群聊彼此独立，跨群可并发执行）维护独立的持久化会话与模型偏好：
+
+- **会话映射**：Codex 映射保存在 SQLite 的 `codex_sessions` 表（重启后通过 `thread/resume` 恢复）；AGY 映射保存在 `agy_sessions` 表（重启后通过 `session/resume` 恢复）。
+- **模型切换**：发送 `模型`（或 `切换模型`、`model`、`models`）可弹出交互式模型选择卡片，也可直接发送 `model <别名或模型ID>`（如 `model agy`、`model codex`、`model neon-high`、`model claude-sonnet-5-5-medium`、`model default`）切换当前会话引擎与模型。切换到非默认或 AGY 模型时，卡片标题栏会显示模型标签。
+- **跨引擎上下文桥接**：同一会话在 Codex 与 AGY 之间切换时，Gateway 会通过 `chat_bridge_turns` 与 `chat_backend_cursors` 自动将切换前未同步的近期问答摘要（`<cross_backend_history>`）增量注入目标引擎，衔接对话背景。
+- **重置会话**：发送 `新会话`、`重启会话`、`重新开始`、`new session`，或点击卡片上的“开始新会话”按钮，会先中断进行中的任务，并同时清空当前 `chat_id` 的 Codex thread、AGY session 及跨引擎桥接记录。
+
+### 状态卡片、Reaction 与在线增量授权
+
+- **Reaction 流转**：Gateway 接受任务后会在原消息并发添加 `OnIt`（正在做）和 `Coffee` 工作 reaction（不提前打勾）。任务处理完成后，自动移除原消息上的工作 reaction 并补上 `CheckMark` 确认勾号；若任务被手动中断（`停止` / 卡片“停止”按钮），仅移除工作 reaction，不添加 `CheckMark`。
+- **实时进度卡片**：自然语言任务会回复一张状态卡片，实时展示过程说明以及按调用 ID 原位更新的工具名称、状态和耗时（每秒刷新计时并合并工具更新，最多展示 12 次近期或进行中的调用，点击可展开脱敏参数、命令、退出码与截断输出）。成功完成后原卡切换为最终答案并添加 `DONE` 和 `PARTY` reaction；失败则添加 `FACEPALM`。reaction 或卡片更新失败不会中断任务，最终答案会自动降级为普通文本回复。
+- **权限引导**：当 `--as user` 缺少个人飞书权限时，回复卡会自动附带“开通权限”链接与“我已完成授权”回调按钮以在线完成增量 OAuth 授权；当 `--as bot` 缺少开发者后台应用权限时，则直接提示前往飞书开发者后台开通并发布版本，不误弹个人授权按钮。
+- **异常诊断**：后端服务异常时，失败卡会展示原因分类、建议动作、可检索错误编号和日志路径（`logs/api.log`）。
 
 ## 首次安装
 
-完整步骤见[本机飞书 Agent Gateway 安装指南](docs/local-agent-setup.md)。首次安装需要先创建飞书应用并登录 `lark-cli` 和 Codex；项目初始化默认使用阿里云 PyPI 镜像：
+完整步骤见[本机飞书 Agent Gateway 安装指南](docs/local-agent-setup.md)。首次安装需要先创建飞书应用并登录 `lark-cli` 和 Codex（如使用 AGY 引擎还需本机安装并登录 `agy`）；项目初始化默认使用阿里云 PyPI 镜像：
 
 ```bash
 git clone git@github.com:spxix/lark-codex-agent.git lark-cli-gateway
@@ -72,6 +90,7 @@ npm install -g @larksuite/cli @openai/codex \
 常用运维命令：
 
 ```bash
+make status
 make logs
 make restart
 make stop
@@ -81,7 +100,7 @@ make stop
 
 启用后，独立 updater 进程会定时检查固定的远端分支。新提交必须是当前版本的
 fast-forward 后继，并会先在临时 Git worktree 中执行依赖同步、lint 和完整测试；全部通过
-后才更新运行目录、重启 API/worker、等待 `/readyz`，然后由机器人私聊通知结果。本地存在
+后才更新运行目录、重启 API/worker/memory、等待 `/readyz`，然后由机器人私聊通知结果。本地存在
 未提交改动、分支分叉或验证失败时不会覆盖或重启，并且同一失败只通知一次。
 
 ```dotenv
@@ -94,60 +113,54 @@ GATEWAY_AUTO_UPDATE_NOTIFY_USER=ou_your_open_id
 ```
 
 修改配置后执行 `make restart`。可用 `make status` 查看 updater，用
-`tail -f logs/updater.log` 查看更新日志。`make stop` 会停止 updater；自动部署过程只重启
-API 和 worker，不会中断 updater 自身。
+`tail -f logs/updater.log` 查看更新日志。`make stop` 会停止全部进程（含 updater）；自动部署过程只重启业务服务进程，不会中断 updater 自身。
 
 开发模式可运行 `make dev`。FastAPI 文档位于 `http://127.0.0.1:20020/docs`。
 
 ## 飞书后台要求
 
 - 当前 `lark-cli` profile 的应用已开启机器人能力。
-- 事件订阅使用长连接，同时订阅 `im.message.receive_v1` 和
-  `card.action.trigger`、`application.bot.menu_v6`。施工卡片上的“停止”按钮会中断对应的 Codex turn。
-- `application.bot.menu_v6` 是可选订阅；未配置时菜单功能不可用，但不影响消息、卡片和
-  Gateway 就绪状态。worker 会持续重试，后台补订阅后自动启用。
-- 机器人菜单的 `pause_session`、`new_session`、`restart_service` 分别暂停当前任务、
-  新建 Buddy 会话和重启 Gateway；重启就绪后机器人会主动通知点击者。
-- 发送 `新会话`、`重启会话` 或 `重新开始` 会先中断当前 turn，再清空该聊天绑定的
-  Codex thread；无需删除飞书聊天记录。
-- 完成或中断后的卡片提供“开始新会话”按钮，确认后原地清空上下文并显示新会话已就绪。
-- 发送 `停止`、`取消` 或 `stop` 可直接中断当前任务，作为卡片按钮的兜底入口。
-- 应用至少具备 `im:message.p2p_msg:readonly`、`im:message:readonly` 和机器人发消息权限。
-- 权限或事件配置变更后，发布新的应用版本。
+- 事件订阅使用长连接，订阅 `im.message.receive_v1`、`card.action.trigger`（在“回调配置”中开启长连接卡片回调）以及可选的 `application.bot.menu_v6`。
+- `application.bot.menu_v6` 为可选订阅；未配置时自定义菜单不可用，但不影响消息、卡片和 Gateway `/readyz` 就绪状态。worker 会在后台持续重试，补订阅并发布版本后自动启用。
+- 机器人自定义菜单支持以下事件 key：
+  - `pause_session`：暂停当前私聊正在执行的任务
+  - `new_session`：新建 Buddy 会话（清空双引擎上下文与桥接记录）
+  - `switch_model` 或 `model:<预设名>`（如 `model:agy-neon-high`、`model:codex`、`model:default`）：弹出模型切换卡片或直接切换到指定模型
+  - `restart_service`：重启 Gateway 并在就绪后主动私聊通知点击者
+- 应用至少具备 `im:message.p2p_msg:readonly`、`im:message:readonly` 和机器人发消息权限；如需在群聊 @机器人时由机器人读取群聊历史上下文，还需开通 `im:message.group_msg` 和 `im:chat:readonly`（若需读取机器人入群前的历史消息，目标群聊需开启“新成员可查看历史消息”）。
+- 权限、菜单或事件配置变更后，需创建并发布新的应用版本。
 
 ## HTTP 接口
 
 - `GET /health`：API 进程存活。
-- `GET /readyz`：CLI、SQLite、worker 和 Codex app-server 就绪；worker 只有在飞书
-  WebSocket 已连接时才会就绪，重连期间返回 503。
+- `GET /readyz`：`lark-cli`、SQLite、worker 心跳/WebSocket 连接以及默认 Agent 后端（`GATEWAY_AGENT_BACKEND` 指定的 Codex app-server 或 AGY ACP server）均就绪；重连期间返回 `503`。
 - `GET /admin/stats`：需 `Authorization: Bearer <GATEWAY_ADMIN_TOKEN>`。
-- `POST /internal/events`：worker 使用的本机事件入口，需相同 Bearer token。
-- `POST /internal/menu-actions`：worker 使用的菜单事件入口，需相同 Bearer token。
+- `POST /internal/events`：worker 投递飞书消息的本机入口，需相同 Bearer token。
+- `POST /internal/card-actions`：worker 投递卡片按钮回调的本机入口，需相同 Bearer token。
+- `POST /internal/menu-actions`：worker 投递机器人菜单事件的本机入口，需相同 Bearer token。
 
 业务命令只从飞书 worker 进入，HTTP API 不暴露远程命令执行接口。
 
 ## 时序日志
 
-API 日志会记录：
+API 日志（`logs/api.log`）会记录：
 
-- `codex_thread_created` / `codex_thread_resumed`
-- `codex_turn_start`，包含排队耗时 `queue_ms`
-- `codex_turn_complete`，包含 thread、turn、状态和耗时
-- `working_reaction_added`
+- `codex_thread_created` / `codex_thread_resumed`、`codex_turn_start`（含 `queue_ms`）、`codex_turn_complete`
+- `agy_session_created` / `agy_session_resumed`、`agy_turn_start`（含 `model` 与 `queue_ms`）、`agy_turn_complete`
+- `reaction_added`（含 `reaction_type` 与 `duration_ms`）
+- `card_model_selected` / `menu_model_action_processed` / `card_session_reset` / `card_stop_requested`
 - `message_processed`
 
-worker 日志会记录 `event_forwarded`。使用 `make logs` 可同时查看 API、worker 和 memory worker 日志。
+worker 日志（`logs/worker.log`）会记录 `event_forwarded`。使用 `make logs` 可同时查看 API、worker、memory 和 updater 日志。
 
 ## Memory
 
-Gateway 会把成功处理的新会话记录到 SQLite。独立的 memory worker 每天按
-`Asia/Shanghai` 汇总前一天的对话，并写入 `memory/YYYY-MM-DD/index.md` 和多个 topic 文件；
-同一日期已经生成的总结不会重复调用模型。
+Gateway 会把成功处理的对话按会话类型（`p2p` / `group`）记录到 SQLite。独立的 memory worker 每天按 `Asia/Shanghai` 汇总前一天的对话，并写入 `memory/YYYY-MM-DD/index.md` 和按主题拆分的 Markdown 文件；同一日期、同一作用域已生成的总结不会重复调用模型：
 
-自然语言请求会先按发送者对已生成的 memory 使用 `jieba` 中文分词和 SQLite FTS5
-`bm25()` 排序检索，再将最多 5 条相关总结作为参考上下文交给 Codex。显式的 `lark ...`
-命令不经过 memory 检索。当前版本只处理
-功能启用后产生的新会话，不能自动补齐启用前的历史消息。
+- **私聊个人 Memory**：按用户（`ou_xxx`）归档为 `<ou_xxx>-<topic>.md`（`index.md` 中位于 `## 用户 <ou_xxx>`）。
+- **群聊独立 Memory**：每个群聊按 `group:<chat_id>` 独立归档为 `group-<chat_id>-<topic>.md`（`index.md` 中位于 `## 群聊 <chat_id>`），与个人私聊及其他群聊完全隔离、互不共享。
+
+自然语言请求会仅在当前会话所属的作用域内（私聊只查发送者个人 Memory，群聊只查本群自己的 Memory）使用 `jieba` 中文分词和 SQLite FTS5 `bm25()` 排序检索，再将最多 5 条相关总结作为参考上下文交给 Agent，同时禁止 Agent 直接读取本地 `memory/` 与 `data/` 目录。显式的 `lark ...` 命令不经过 memory 检索。当前版本只处理功能启用后产生的新会话，不能自动补齐启用前的历史消息。
 
 ```dotenv
 GATEWAY_MEMORY_DIR=memory

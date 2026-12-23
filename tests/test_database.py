@@ -102,3 +102,57 @@ def test_memory_search_does_not_require_natural_language_filler_terms(tmp_path: 
     matches = repository.search_memory_documents("ou_1", "帮我看看之前的项目部署方案")
 
     assert [item[1] for item in matches] == ["deployment"]
+
+
+def test_migrates_legacy_conversation_messages_chat_type_from_user_chats(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    now = datetime.now(UTC).isoformat()
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE user_chats (
+                user_id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE conversation_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT NOT NULL,
+                chat_id TEXT NOT NULL,
+                sender_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute("INSERT INTO user_chats VALUES (?, ?, ?)", ("ou_1", "oc_p2p", now))
+        conn.execute(
+            "INSERT INTO conversation_messages "
+            "(message_id, chat_id, sender_id, role, content, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("m1", "oc_p2p", "ou_1", "user", "私聊内容", now),
+        )
+        conn.execute(
+            "INSERT INTO conversation_messages "
+            "(message_id, chat_id, sender_id, role, content, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("m2", "oc_grp_1", "ou_1", "user", "群聊内容", now),
+        )
+
+    repository = Repository(db_path)
+    repository.initialize()
+    start = datetime.now(UTC) - timedelta(minutes=1)
+    end = datetime.now(UTC) + timedelta(minutes=1)
+
+    p2p_msgs = repository.get_conversation_messages("ou_1", start, end, chat_type="p2p")
+    assert [m["content"] for m in p2p_msgs] == ["私聊内容"]
+    assert repository.list_active_group_chats(frozenset({"ou_1"}), start, end) == [
+        "oc_grp_1"
+    ]
+    grp_msgs = repository.get_group_conversation_messages("oc_grp_1", start, end)
+    assert [m["content"] for m in grp_msgs] == ["群聊内容"]

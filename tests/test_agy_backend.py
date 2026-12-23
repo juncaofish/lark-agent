@@ -360,7 +360,7 @@ async def test_agent_router_switches_per_chat_and_isolates_sessions(tmp_path: Pa
         def __init__(self, name: str):
             self.name = name
             self.is_ready = True
-            self.calls: list[tuple[str, str, str | None]] = []
+            self.calls: list[tuple[str, str, str | None, str]] = []
             self.resets: list[str] = []
 
         async def start(self) -> None:
@@ -385,9 +385,10 @@ async def test_agent_router_switches_per_chat_and_isolates_sessions(tmp_path: Pa
             on_progress=None,
             image_paths=(),
             model: str | None = None,
+            chat_type: str = "",
         ) -> AgentResult:
             del request_id, on_progress, image_paths
-            self.calls.append((chat_id, request, model))
+            self.calls.append((chat_id, request, model, chat_type))
             return AgentResult("completed", f"{self.name}:{model}")
 
     codex_stub = StubBackend("codex")
@@ -406,8 +407,18 @@ async def test_agent_router_switches_per_chat_and_isolates_sessions(tmp_path: Pa
     assert agy_option is not None
     await router.set_chat_selection("oc_1", agy_option)
 
-    res2 = await router.run("oc_1", "world")
+    res2 = await router.run("oc_1", "world", chat_type="group")
     assert res2.message == "agy:gemini-4-neon-high"
+    assert agy_stub.calls[-1] == ("oc_1", "world", "gemini-4-neon-high", "group")
+    agy_prompt = AgyAgent(
+        config,
+        repository,
+        AgyAcpServer(agy_bin="agy"),
+    )._build_prompt("总结群聊", chat_id="oc_1", chat_type="group", request_id="om_1")
+    assert "<feishu_chat_context>" in agy_prompt
+    assert "chat_type: group" in agy_prompt
+    assert "chat_id: oc_1" in agy_prompt
+    assert "trigger_message_id: om_1" in agy_prompt
     await router.reset("oc_1")
     assert agy_stub.resets == ["oc_1"]
     assert codex_stub.resets == ["oc_1"]
@@ -449,8 +460,9 @@ async def test_cross_backend_incremental_bridge_and_reset_guardrails(tmp_path: P
             on_progress=None,
             image_paths=(),
             model: str | None = None,
+            chat_type: str = "",
         ) -> AgentResult:
-            del chat_id, request_id, on_progress, image_paths, model
+            del chat_id, request_id, on_progress, image_paths, model, chat_type
             self.prompts.append(request)
             return self.next_result
 

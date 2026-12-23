@@ -147,7 +147,8 @@ class Repository:
                     sender_id TEXT NOT NULL,
                     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
                     content TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    chat_type TEXT NOT NULL DEFAULT 'p2p'
                 );
                 CREATE TABLE IF NOT EXISTS memory_documents (
                     memory_date TEXT NOT NULL,
@@ -161,6 +162,24 @@ class Repository:
                 );
                 """
             )
+            conv_columns = {
+                str(row[1])
+                for row in connection.execute("PRAGMA table_info(conversation_messages)")
+            }
+            if "chat_type" not in conv_columns:
+                connection.executescript(
+                    """
+                    ALTER TABLE conversation_messages
+                        ADD COLUMN chat_type TEXT NOT NULL DEFAULT 'p2p';
+                    UPDATE conversation_messages
+                    SET chat_type = 'group'
+                    WHERE EXISTS (
+                        SELECT 1 FROM user_chats
+                        WHERE user_chats.user_id = conversation_messages.sender_id
+                          AND user_chats.chat_id != conversation_messages.chat_id
+                    );
+                    """
+                )
             columns = {
                 str(row[1]) for row in connection.execute("PRAGMA table_info(memory_documents)")
             }
@@ -270,28 +289,48 @@ class Repository:
             )
 
     def record_conversation_message(
-        self, message_id: str, chat_id: str, sender_id: str, role: str, content: str
+        self,
+        message_id: str,
+        chat_id: str,
+        sender_id: str,
+        role: str,
+        content: str,
+        chat_type: str = "p2p",
     ) -> None:
         if not content.strip():
             return
+        normalized_type = chat_type if chat_type in {"p2p", "group"} else "p2p"
         with self._connect() as connection:
             connection.execute(
                 """INSERT INTO conversation_messages
-                (message_id, chat_id, sender_id, role, content, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)""",
-                (message_id, chat_id, sender_id, role, content.strip(), _now().isoformat()),
+                (message_id, chat_id, sender_id, role, content, created_at, chat_type)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    message_id,
+                    chat_id,
+                    sender_id,
+                    role,
+                    content.strip(),
+                    _now().isoformat(),
+                    normalized_type,
+                ),
             )
 
     def get_conversation_messages(
-        self, sender_id: str, start: datetime, end: datetime
+        self,
+        sender_id: str,
+        start: datetime,
+        end: datetime,
+        *,
+        chat_type: str = "p2p",
     ) -> list[dict[str, str]]:
         with self._connect() as connection:
             rows = connection.execute(
                 """SELECT chat_id, role, content, created_at
                 FROM conversation_messages
-                WHERE sender_id = ? AND created_at >= ? AND created_at < ?
+                WHERE sender_id = ? AND chat_type = ? AND created_at >= ? AND created_at < ?
                 ORDER BY created_at, id""",
-                (sender_id, start.isoformat(), end.isoformat()),
+                (sender_id, chat_type, start.isoformat(), end.isoformat()),
             ).fetchall()
         return [
             {
@@ -299,6 +338,48 @@ class Repository:
                 "role": str(row[1]),
                 "content": str(row[2]),
                 "created_at": str(row[3]),
+            }
+            for row in rows
+        ]
+
+    def list_active_group_chats(
+        self, allowed_senders: frozenset[str], start: datetime, end: datetime
+    ) -> list[str]:
+        if not allowed_senders:
+            return []
+        placeholders = ", ".join("?" for _ in allowed_senders)
+        params = (*sorted(allowed_senders), start.isoformat(), end.isoformat())
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT DISTINCT chat_id
+                FROM conversation_messages
+                WHERE chat_type = 'group'
+                  AND sender_id IN ({placeholders})
+                  AND created_at >= ? AND created_at < ?
+                ORDER BY chat_id""",
+                params,
+            ).fetchall()
+        return [str(row[0]) for row in rows if row[0]]
+
+    def get_group_conversation_messages(
+        self, chat_id: str, start: datetime, end: datetime
+    ) -> list[dict[str, str]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT chat_id, sender_id, role, content, created_at
+                FROM conversation_messages
+                WHERE chat_id = ? AND chat_type = 'group'
+                  AND created_at >= ? AND created_at < ?
+                ORDER BY created_at, id""",
+                (chat_id, start.isoformat(), end.isoformat()),
+            ).fetchall()
+        return [
+            {
+                "chat_id": str(row[0]),
+                "sender_id": str(row[1]),
+                "role": str(row[2]),
+                "content": str(row[3]),
+                "created_at": str(row[4]),
             }
             for row in rows
         ]

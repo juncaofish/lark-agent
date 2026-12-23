@@ -83,6 +83,7 @@ class AgentRouter:
         request_id: str = "",
         on_progress: ProgressCallback | None = None,
         image_paths: tuple[Path, ...] = (),
+        chat_type: str = "",
     ) -> AgentResult:
         option, _ = await self.get_chat_selection(chat_id)
         if option.backend == "agy":
@@ -93,6 +94,7 @@ class AgentRouter:
                 on_progress=on_progress,
                 image_paths=image_paths,
                 model=option.model,
+                chat_type=chat_type,
             )
         return await self.codex_agent.run(
             chat_id,
@@ -101,4 +103,5 @@ class AgentRouter:
             on_progress=on_progress,
             image_paths=image_paths,
             model=option.model,
+            chat_type=chat_type,
         )
