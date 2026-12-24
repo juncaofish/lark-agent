@@ -3,7 +3,8 @@ import json
 import logging
 import secrets
 import time
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.config import Settings
@@ -28,6 +29,7 @@ class ActiveTurn:
     turn_id: str = ""
     cancel_requested: bool = False
     interrupt_sent: bool = False
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class CodexAgent:
@@ -44,7 +46,7 @@ class CodexAgent:
         self._chat_locks: dict[str, asyncio.Lock] = {}
         self._loaded_threads: set[str] = set()
         self._thread_models: dict[str, str] = {}
-        self._active_turns: dict[str, ActiveTurn] = {}
+        self._active_turns: dict[str, list[ActiveTurn]] = {}
         self._cached_models: tuple[tuple[str, str], ...] = ()
         self._cached_models_at: float = 0.0
         agent_dir = settings.codex_agent_dir.resolve()
@@ -96,9 +98,10 @@ class CodexAgent:
         return await self.app_server.request("account/rateLimits/read", {}, timeout=8)
 
     async def reset(self, chat_id: str) -> bool:
-        active = self._active_turns.get(chat_id)
-        if active:
+        turns = list(self._active_turns.get(chat_id, ()))
+        for active in turns:
             active.cancel_requested = True
+            active.cancel_event.set()
             if active.thread_id and active.turn_id and not active.interrupt_sent:
                 await self._interrupt_active(active)
         async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
@@ -106,15 +109,36 @@ class CodexAgent:
             if thread_id:
                 self._loaded_threads.discard(thread_id)
                 self._thread_models.pop(thread_id, None)
-            return thread_id is not None or active is not None
+            return thread_id is not None or bool(turns)
+
+    def _find_matching_turns(
+        self, chat_id: str, request_id: str | None = None
+    ) -> list[ActiveTurn]:
+        if chat_id:
+            candidates = list(self._active_turns.get(chat_id, ()))
+            if request_id is None:
+                return candidates
+            matched = [item for item in candidates if item.request_id == request_id]
+            if matched:
+                return matched
+        if not request_id:
+            return []
+        return [
+            item
+            for turns in self._active_turns.values()
+            for item in turns
+            if item.request_id == request_id
+        ]
 
     async def interrupt(self, chat_id: str, request_id: str | None = None) -> bool:
-        active = self._active_turns.get(chat_id)
-        if not active or (request_id is not None and active.request_id != request_id):
+        matched = self._find_matching_turns(chat_id, request_id)
+        if not matched:
             return False
-        active.cancel_requested = True
-        if active.thread_id and active.turn_id and not active.interrupt_sent:
-            await self._interrupt_active(active)
+        for active in matched:
+            active.cancel_requested = True
+            active.cancel_event.set()
+            if active.thread_id and active.turn_id and not active.interrupt_sent:
+                await self._interrupt_active(active)
         return True
 
     async def run(
@@ -128,12 +152,32 @@ class CodexAgent:
         chat_type: str = "",
     ) -> AgentResult:
         queued_at = time.monotonic()
-        async with self._chat_locks.setdefault(chat_id, asyncio.Lock()), self._semaphore:
+        active = ActiveTurn(request_id=request_id)
+        chat_turns = self._active_turns.setdefault(chat_id, [])
+        chat_turns.append(active)
+        chat_lock = self._chat_locks.setdefault(chat_id, asyncio.Lock())
+        lock_acquired = False
+        sem_acquired = False
+        try:
+            lock_acquired = await _acquire_with_cancel(chat_lock, active.cancel_event)
+            if not lock_acquired:
+                return AgentResult(
+                    status="interrupted",
+                    message="任务已中断。",
+                    exit_code=130,
+                    duration_ms=round((time.monotonic() - queued_at) * 1000),
+                )
+            sem_acquired = await _acquire_with_cancel(self._semaphore, active.cancel_event)
+            if not sem_acquired or active.cancel_requested:
+                return AgentResult(
+                    status="interrupted",
+                    message="任务已中断。",
+                    exit_code=130,
+                    duration_ms=round((time.monotonic() - queued_at) * 1000),
+                )
             queue_ms = round((time.monotonic() - queued_at) * 1000)
             started = time.monotonic()
             thread_id: str | None = None
-            active = ActiveTurn(request_id=request_id)
-            self._active_turns[chat_id] = active
 
             async def turn_started(started_thread_id: str, turn_id: str) -> None:
                 active.thread_id = started_thread_id
@@ -144,6 +188,14 @@ class CodexAgent:
             try:
                 target_model = model or self.settings.codex_model
                 thread_id = await self._get_or_create_thread(chat_id, model=target_model)
+                if active.cancel_requested:
+                    return AgentResult(
+                        status="interrupted",
+                        message="任务已中断。",
+                        exit_code=130,
+                        duration_ms=round((time.monotonic() - started) * 1000),
+                        thread_id=thread_id,
+                    )
                 logger.info(
                     "codex_turn_start chat_id=%s thread_id=%s queue_ms=%s",
                     chat_id,
@@ -199,9 +251,6 @@ class CodexAgent:
             except AppServerError as exc:
                 await self._discard_thread(chat_id, thread_id)
                 return self._app_server_failure(exc, chat_id, request_id, started)
-            finally:
-                if self._active_turns.get(chat_id) is active:
-                    self._active_turns.pop(chat_id, None)
 
             duration_ms = round((time.monotonic() - started) * 1000)
             await asyncio.to_thread(self.repository.record_codex_turn, chat_id)
@@ -230,6 +279,15 @@ class CodexAgent:
                     thread_id=thread_id,
                 )
             return self._parse_result(outcome.final_text, thread_id, duration_ms)
+        finally:
+            with suppress(ValueError):
+                chat_turns.remove(active)
+            if not chat_turns and self._active_turns.get(chat_id) is chat_turns:
+                self._active_turns.pop(chat_id, None)
+            if sem_acquired:
+                self._semaphore.release()
+            if lock_acquired:
+                chat_lock.release()
 
     async def _interrupt_active(self, active: ActiveTurn) -> None:
         active.interrupt_sent = True
@@ -395,6 +453,43 @@ class CodexAgent:
             f"{self.settings.lark_identity!r}。遵循开发者指令中的所有约束。"
             "最终只返回 schema 要求的 JSON。"
         )
+
+
+async def _acquire_with_cancel(
+    resource: asyncio.Lock | asyncio.Semaphore,
+    cancel_event: asyncio.Event,
+) -> bool:
+    if cancel_event.is_set():
+        return False
+    acquire_task = asyncio.create_task(resource.acquire())
+    cancel_task = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {acquire_task, cancel_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if acquire_task in done:
+            await acquire_task
+            return True
+        acquire_task.cancel()
+        try:
+            await acquire_task
+        except asyncio.CancelledError:
+            return False
+        resource.release()
+        return False
+    except BaseException:
+        if not acquire_task.done():
+            acquire_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await acquire_task
+        elif not acquire_task.cancelled() and acquire_task.exception() is None:
+            resource.release()
+        raise
+    finally:
+        cancel_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await cancel_task
 
 
 def _format_chat_context(

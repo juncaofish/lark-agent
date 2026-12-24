@@ -288,6 +288,14 @@ class Repository:
                 ),
             )
 
+    def has_execution(self, message_id: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM executions WHERE message_id = ? LIMIT 1",
+                (message_id,),
+            ).fetchone()
+        return row is not None
+
     def record_conversation_message(
         self,
         message_id: str,

@@ -20,6 +20,14 @@ _processing_tasks: set[asyncio.Task[None]] = set()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    settings = get_settings()
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=settings.log_level,
+            format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        )
+    else:
+        logging.getLogger("app").setLevel(settings.log_level)
     get_repository()
     codex = get_codex_agent()
     await codex.start()

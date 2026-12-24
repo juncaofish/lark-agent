@@ -106,6 +106,13 @@ def _write_fake_acp_script(tmp_path: Path) -> Path:
                     blocks = params.get("prompt") or []
                     text = blocks[0].get("text", "") if blocks else ""
                     has_img = any(b.get("type") == "image" for b in blocks)
+                    if "hang_on_cancel" in text:
+                        # Consume session/cancel but intentionally never send a prompt result
+                        cancel_line = sys.stdin.readline()
+                        cancel_msg = json.loads(cancel_line)
+                        assert cancel_msg.get("method") == "session/cancel"
+                        time.sleep(5)
+                        continue
                     if "cancel_me" in text:
                         # Wait for session/cancel notification
                         cancel_line = sys.stdin.readline()
@@ -343,6 +350,42 @@ async def test_agy_agent_end_to_end_and_cancel(tmp_path: Path) -> None:
         cancelled = await task
         assert cancelled.status == "interrupted"
         assert cancelled.exit_code == 130
+
+        # Cancel grace fallback when ACP ignores session/cancel
+        server.cancel_grace_seconds = 0.05
+        hung_started = asyncio.Event()
+        orig_start_turn = server.start_turn
+
+        async def wrapped_start_turn(*args, **kwargs):
+            orig_cb = kwargs.get("on_started")
+
+            async def notify_started(sid: str, tid: str) -> None:
+                if orig_cb:
+                    await orig_cb(sid, tid)
+                hung_started.set()
+
+            kwargs["on_started"] = notify_started
+            return await orig_start_turn(*args, **kwargs)
+
+        server.start_turn = wrapped_start_turn  # type: ignore[method-assign]
+        hung_task = asyncio.create_task(
+            agent.run("oc_chat_1", "hang_on_cancel", request_id="req_hung")
+        )
+        await asyncio.wait_for(hung_started.wait(), timeout=2)
+        # Queue a second turn behind req_hung and cancel the queued turn immediately
+        queued_task = asyncio.create_task(
+            agent.run("oc_chat_1", "plain_reply", request_id="req_queued")
+        )
+        await asyncio.sleep(0)
+        assert await agent.interrupt("oc_chat_1", "req_queued")
+        queued_res = await asyncio.wait_for(queued_task, timeout=1)
+        assert queued_res.status == "interrupted"
+
+        assert await agent.interrupt("oc_chat_1", "req_hung")
+        hung_res = await asyncio.wait_for(hung_task, timeout=1)
+        assert hung_res.status == "interrupted"
+        assert hung_res.exit_code == 130
+        server.start_turn = orig_start_turn  # type: ignore[method-assign]
 
         # Reset clears SQLite session
         assert await agent.reset("oc_chat_1") is True

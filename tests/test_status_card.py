@@ -62,6 +62,22 @@ def test_progress_card_has_bound_stop_button() -> None:
     }
 
 
+def test_progress_card_stopping_state_hides_stop_button() -> None:
+    card = build_progress_card(
+        ["正在等待远程作业完成"],
+        elapsed_seconds=45,
+        request_message_id="om_request",
+        stopping=True,
+    )
+
+    assert card["header"]["title"]["content"] == "Buddy 正在停止"  # type: ignore[index]
+    assert card["header"]["template"] == "orange"  # type: ignore[index]
+    assert card["header"]["text_tag_list"][0]["text"]["content"] == "停止中"  # type: ignore[index]
+    elements = card["body"]["elements"]  # type: ignore[index]
+    assert all(el.get("element_id") != "stop_task" for el in elements)
+    assert "已收到停止请求" in elements[1]["content"]
+
+
 def test_interrupted_card_replaces_stop_with_new_session_button() -> None:
     card = build_interrupted_card()
 
