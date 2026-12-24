@@ -13,11 +13,12 @@
 私聊机器人时可以直接发送自然语言；群聊中需要 @机器人。`lark` 前缀可选，并继续兼容：
 
 ```text
+/model / /models / /model 6.3 / /model opus-high / /model neon-high / /model default
+/usage / /usage codex / /usage agy
+/new / /stop / /status / /help
 lark whoami
 lark calendar +agenda
 lark task +get-my-tasks
-lark status
-模型 / model agy / model codex / model neon-high / model default
 新会话 / 重启会话 / 重新开始
 停止 / 取消 / stop
 帮我看看今天有哪些会议
@@ -46,7 +47,8 @@ token 仅限发起人使用，默认 10 分钟过期。
 每个飞书 `chat_id`（私聊与各群聊彼此独立，跨群可并发执行）维护独立的持久化会话与模型偏好：
 
 - **会话映射**：Codex 映射保存在 SQLite 的 `codex_sessions` 表（重启后通过 `thread/resume` 恢复）；AGY 映射保存在 `agy_sessions` 表（重启后通过 `session/resume` 恢复）。
-- **模型切换**：发送 `模型`（或 `切换模型`、`model`、`models`）可弹出交互式模型选择卡片，也可直接发送 `model <别名或模型ID>`（如 `model agy`、`model codex`、`model neon-high`、`model claude-sonnet-5-5-medium`、`model default`）切换当前会话引擎与模型。切换到非默认或 AGY 模型时，卡片标题栏会显示模型标签。
+- **模型切换（`/model` / `/models`）**：发送 `/model`（或 `/models`、`模型`、`切换模型`、`model`）可弹出交互式模型选择卡片（顶部提供常用快捷按钮，下方按 Codex / AGY Gemini / AGY Claude 分组折叠展示全部可用模型，并自动合并后端在线模型列表）；也可直接发送 `/model <模型名或模糊关键词>`（如 `/model 6.3`、`/model GPT 6.3 Astra`、`/model opus high`、`/model neon-high`、`/model helium`、`/model default`）。若关键词命中多个候选模型，卡片顶部会置顶列出候选按钮供一键点击切换。
+- **实时额度（`/usage`）**：发送 `/usage`（或 `/quota`、`额度`、`/usage codex`、`/usage agy`）零 Token 直连查询 Codex（`account/rateLimits/read`）与 AGY（`agy usage --json`）的 5 小时及周额度剩余百分比、进度条与重置倒计时，并支持卡片内一键“刷新额度”与“切换模型”。
 - **跨引擎上下文桥接**：同一会话在 Codex 与 AGY 之间切换时，Gateway 会通过 `chat_bridge_turns` 与 `chat_backend_cursors` 自动将切换前未同步的近期问答摘要（`<cross_backend_history>`）增量注入目标引擎，衔接对话背景。
 - **重置会话**：发送 `新会话`、`重启会话`、`重新开始`、`new session`，或点击卡片上的“开始新会话”按钮，会先中断进行中的任务，并同时清空当前 `chat_id` 的 Codex thread、AGY session 及跨引擎桥接记录。
 
@@ -126,6 +128,7 @@ GATEWAY_AUTO_UPDATE_NOTIFY_USER=ou_your_open_id
   - `pause_session`：暂停当前私聊正在执行的任务
   - `new_session`：新建 Buddy 会话（清空双引擎上下文与桥接记录）
   - `switch_model` 或 `model:<预设名>`（如 `model:agy-neon-high`、`model:codex`、`model:default`）：弹出模型切换卡片或直接切换到指定模型
+  - `usage`（或 `check_usage`）：主动推送双引擎实时额度卡片
   - `restart_service`：重启 Gateway 并在就绪后主动私聊通知点击者
 - 应用至少具备 `im:message.p2p_msg:readonly`、`im:message:readonly` 和机器人发消息权限；如需在群聊 @机器人时由机器人读取群聊历史上下文，还需开通 `im:message.group_msg` 和 `im:chat:readonly`（若需读取机器人入群前的历史消息，目标群聊需开启“新成员可查看历史消息”）。
 - 权限、菜单或事件配置变更后，需创建并发布新的应用版本。

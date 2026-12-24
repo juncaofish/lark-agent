@@ -3,9 +3,14 @@ import html
 import json
 import re
 import shlex
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
-from app.services.model_catalog import ModelOption
+from app.services.model_catalog import ModelCatalogView, ModelOption
 from app.services.progress import ProgressState
+from app.services.usage_service import BackendUsageSnapshot, QuotaBucket, UsageReport
+
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 _BARE_FEISHU_DOCUMENT_URL = re.compile(
     r"(?<!\()https://(?:[a-zA-Z0-9-]+\.)?"
@@ -148,6 +153,40 @@ def build_new_session_card() -> dict[str, object]:
     )
 
 
+def _model_button(
+    option: ModelOption,
+    active: ModelOption,
+    element_id: str,
+    *,
+    show_backend_prefix: bool = True,
+) -> dict[str, object]:
+    selected = option.backend == active.backend and option.model == active.model
+    raw_label = option.button_label or option.label
+    if show_backend_prefix and option.backend == "agy" and not raw_label.startswith("AGY"):
+        button_text = f"AGY · {raw_label}"
+    else:
+        button_text = raw_label
+    return {
+        "tag": "button",
+        "element_id": element_id,
+        "text": {
+            "tag": "plain_text",
+            "content": f"✓ {button_text}" if selected else button_text,
+        },
+        "type": "primary_filled" if selected else "default",
+        "width": "fill",
+        "behaviors": [
+            {
+                "type": "callback",
+                "value": {
+                    "action": "select_model",
+                    "model_key": option.key,
+                },
+            }
+        ],
+    }
+
+
 def build_model_card(
     active: ModelOption,
     options: tuple[ModelOption, ...],
@@ -155,13 +194,16 @@ def build_model_card(
     is_custom: bool = False,
     switched: bool = False,
     notice: str = "",
+    catalog_view: ModelCatalogView | None = None,
+    candidates: tuple[ModelOption, ...] = (),
 ) -> dict[str, object]:
     scope = "会话自定义" if is_custom else "全局默认"
     prefix = f"{_safe_markdown(notice)}\n\n" if notice else ""
     details = (
-        f"{prefix}点击下方按钮立即切换当前会话的后端与模型"
-        "（同后端切模型共享完整上下文，跨后端自动桥接最近对话记录）。\n"
-        "也可直接发送：`model agy`、`model codex`、`model <模型ID>` 或 `model default`。"
+        f"{prefix}点击按钮立即切换当前会话模型"
+        "（同引擎切模型共享完整上下文，跨引擎自动桥接近期对话）。\n"
+        "快捷指令：`/model <模型或别名>`（如 `/model 6.3`、`/model opus-high`、"
+        "`/model neon-high`、`/model default`）或 `/usage` 查看额度。"
     )
     card = _card(
         title="Buddy 模型切换",
@@ -174,30 +216,44 @@ def build_model_card(
         extra_tag=active.short_label,
     )
     elements: list[dict[str, object]] = card["body"]["elements"]  # type: ignore[index,assignment]
-    for index, option in enumerate(options):
-        selected = option.backend == active.backend and option.model == active.model
-        button_text = option.button_label or option.label
-        elements.append(
-            {
-                "tag": "button",
-                "element_id": f"mdl_{index}",
-                "text": {
-                    "tag": "plain_text",
-                    "content": f"✓ {button_text}" if selected else button_text,
-                },
-                "type": "primary_filled" if selected else "default",
-                "width": "fill",
-                "behaviors": [
+
+    if candidates:
+        for idx, cand in enumerate(candidates[:8]):
+            elements.append(_model_button(cand, active, f"mdl_cand_{idx}"))
+
+    quick_list = list(catalog_view.quick_options if catalog_view is not None else options)
+    if not any(o.backend == active.backend and o.model == active.model for o in quick_list):
+        quick_list.insert(0, active)
+
+    if candidates:
+        elements.append({"tag": "markdown", "content": "**常用快捷切换**"})
+    for index, option in enumerate(quick_list):
+        elements.append(_model_button(option, active, f"mdl_{index}"))
+
+    if catalog_view is not None:
+        for g_idx, group in enumerate(catalog_view.groups):
+            panel_buttons = [
+                _model_button(
+                    opt,
+                    active,
+                    f"mdl_g{g_idx}_{o_idx}",
+                    show_backend_prefix=False,
+                )
+                for o_idx, opt in enumerate(group.options)
+            ]
+            if panel_buttons:
+                elements.append(
                     {
-                        "type": "callback",
-                        "value": {
-                            "action": "select_model",
-                            "model_key": option.key,
+                        "tag": "collapsible_panel",
+                        "element_id": f"mdl_grp_{group.group_id}",
+                        "expanded": False,
+                        "header": {
+                            "title": {"tag": "plain_text", "content": group.title}
                         },
+                        "elements": panel_buttons,
                     }
-                ],
-            }
-        )
+                )
+
     if is_custom:
         elements.append(
             {
@@ -217,7 +273,202 @@ def build_model_card(
                 ],
             }
         )
+    elements.append(
+        {
+            "tag": "button",
+            "element_id": "mdl_usage",
+            "text": {"tag": "plain_text", "content": "查看实时额度 (/usage)"},
+            "type": "default",
+            "width": "fill",
+            "behaviors": [
+                {
+                    "type": "callback",
+                    "value": {
+                        "action": "refresh_usage",
+                        "scope": "all",
+                    },
+                }
+            ],
+        }
+    )
     return card
+
+
+def build_usage_loading_card(
+    active: ModelOption,
+    *,
+    is_custom: bool = False,
+    scope: str = "all",
+) -> dict[str, object]:
+    scope_label = "会话自定义" if is_custom else "全局默认"
+    return _card(
+        title="Buddy 额度与用量",
+        tag="查询中",
+        template="blue",
+        background="blue-50",
+        foreground="blue",
+        focus=f"当前会话：{active.label}（{scope_label}）",
+        details=f"正在拉取 {scope.upper() if scope != 'all' else 'Codex 与 AGY'} 实时配额，请稍候…",
+        extra_tag=active.short_label,
+    )
+
+
+def build_usage_card(
+    active: ModelOption,
+    report: UsageReport,
+    *,
+    is_custom: bool = False,
+    notice: str = "",
+) -> dict[str, object]:
+    scope_label = "会话自定义" if is_custom else "全局默认"
+    snapshots: list[BackendUsageSnapshot] = []
+    ordered = (
+        (report.agy, report.codex)
+        if active.backend == "agy"
+        else (report.codex, report.agy)
+    )
+    for item in ordered:
+        if item is not None:
+            snapshots.append(item)
+
+    lowest = _lowest_active_remaining(active.backend, snapshots)
+    if lowest is not None and lowest <= 5.0:
+        template, bg, fg, tag = "red", "red-50", "red", "额度紧张"
+    elif lowest is not None and lowest < 20.0:
+        template, bg, fg, tag = "orange", "orange-50", "orange", "额度偏低"
+    else:
+        template, bg, fg, tag = "blue", "blue-50", "blue", "实时配额"
+
+    sections: list[str] = []
+    if notice:
+        sections.append(_safe_markdown(notice))
+    for snapshot in snapshots:
+        sections.append(_format_backend_usage(snapshot, report.fetched_at))
+    fetched_local = report.fetched_at.astimezone(_SHANGHAI_TZ).strftime("%H:%M:%S")
+    sections.append(
+        f"查询时间：{fetched_local} (CST) · 发送 `/usage codex` 或 `/usage agy` 可单独查看"
+    )
+
+    card = _card(
+        title="Buddy 额度与用量",
+        tag=tag,
+        template=template,
+        background=bg,
+        foreground=fg,
+        focus=f"当前会话：{active.label}（{scope_label}）",
+        details="\n\n---\n\n".join(sections),
+        extra_tag=active.short_label,
+    )
+    elements: list[dict[str, object]] = card["body"]["elements"]  # type: ignore[index,assignment]
+    elements.append(
+        {
+            "tag": "button",
+            "element_id": "usage_refresh",
+            "text": {"tag": "plain_text", "content": "刷新额度"},
+            "type": "primary_filled",
+            "width": "fill",
+            "behaviors": [
+                {
+                    "type": "callback",
+                    "value": {
+                        "action": "refresh_usage",
+                        "scope": report.scope,
+                    },
+                }
+            ],
+        }
+    )
+    elements.append(
+        {
+            "tag": "button",
+            "element_id": "usage_switch_model",
+            "text": {"tag": "plain_text", "content": "切换模型 (/model)"},
+            "type": "default",
+            "width": "fill",
+            "behaviors": [
+                {
+                    "type": "callback",
+                    "value": {
+                        "action": "open_model_picker",
+                    },
+                }
+            ],
+        }
+    )
+    return card
+
+
+def _lowest_active_remaining(
+    active_backend: str, snapshots: list[BackendUsageSnapshot]
+) -> float | None:
+    values: list[float] = []
+    for snap in snapshots:
+        if snap.backend == active_backend and snap.available:
+            for grp in snap.groups:
+                for b in grp.buckets:
+                    values.append(b.remaining_percent)
+    return min(values) if values else None
+
+
+def _format_backend_usage(snapshot: BackendUsageSnapshot, now: datetime) -> str:
+    header = (
+        f"**{snapshot.title} · {snapshot.plan}**"
+        if snapshot.plan
+        else f"**{snapshot.title}**"
+    )
+    if not snapshot.available:
+        return f"{header}\n⚠️ {_safe_markdown(snapshot.error or '暂不可用')}"
+    blocks: list[str] = [header]
+    for group in snapshot.groups:
+        lines: list[str] = []
+        show_group_title = len(snapshot.groups) > 1 or group.name not in {
+            "Codex 通用配额",
+            snapshot.title,
+        }
+        if show_group_title:
+            lines.append(f"**{_safe_markdown(group.name)}**")
+        if group.description:
+            lines.append(f"_{_safe_markdown(group.description)}_")
+        for bucket in group.buckets:
+            lines.append(_format_quota_bucket(bucket, now))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def _format_quota_bucket(bucket: QuotaBucket, now: datetime) -> str:
+    rem = bucket.remaining_percent
+    dot = "🟢" if rem >= 50.0 else ("🟡" if rem >= 20.0 else "🔴")
+    filled = max(0, min(10, round(rem / 10.0)))
+    bar = "█" * filled + "░" * (10 - filled)
+    pct_str = f"{rem:.0f}%" if rem in {0.0, 100.0} else f"{rem:.1f}%"
+    reset_part = _format_reset_time(bucket.reset_at, now, rem)
+    return f"- {bucket.label}：{dot} `{bar}` **剩余 {pct_str}**（{reset_part}）"
+
+
+def _format_reset_time(
+    reset_at: datetime | None, now: datetime, remaining_percent: float
+) -> str:
+    if reset_at is None:
+        return "满额未触发计时" if remaining_percent >= 99.9 else "重置时间未知"
+    local_reset = reset_at.astimezone(_SHANGHAI_TZ)
+    local_now = now.astimezone(_SHANGHAI_TZ)
+    if local_reset.date() == local_now.date():
+        time_label = f"{local_reset.strftime('%H:%M')} 重置"
+    else:
+        time_label = f"{local_reset.strftime('%m-%d %H:%M')} 重置"
+    delta_seconds = int((reset_at - now).total_seconds())
+    if delta_seconds <= 0:
+        return f"{time_label} · 即将刷新"
+    days, rem_sec = divmod(delta_seconds, 86400)
+    hours, rem_sec = divmod(rem_sec, 3600)
+    minutes = rem_sec // 60
+    if days > 0:
+        countdown = f"{days}天{hours}小时后" if hours > 0 else f"{days}天后"
+    elif hours > 0:
+        countdown = f"{hours}小时{minutes}分后" if minutes > 0 else f"{hours}小时后"
+    else:
+        countdown = f"{max(1, minutes)}分后"
+    return f"{time_label} · {countdown}"
 
 
 def _append_activity(
