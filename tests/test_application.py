@@ -541,6 +541,176 @@ async def test_authorized_stop_card_action_interrupts_matching_request(tmp_path:
     assert codex.interrupts == [("oc_1", "om_1")]
 
 
+async def test_stop_card_action_recovers_orphaned_progress_card_after_restart(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    # Simulate an orphaned request claimed before a service restart with no execution row
+    repository.claim_message("om_orphan", "ou_allowed")
+    repository.record_conversation_message(
+        "om_orphan", "oc_1", "ou_allowed", "user", "长耗时任务", "p2p"
+    )
+    feishu = FakeFeishu()
+    codex = FakeCodex()
+    codex.interrupt_result = False
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        codex,  # type: ignore[arg-type]
+    )
+    action = CardActionEvent(
+        "evt_orphan_stop",
+        "ou_allowed",
+        "om_orphan_card",
+        "oc_1",
+        "button",
+        json.dumps({"action": "stop_codex", "request_message_id": "om_orphan"}),
+    )
+
+    await service.handle_card_action(action)
+
+    assert codex.interrupts == [("oc_1", "om_orphan")]
+    assert feishu.card_updates == [
+        (
+            "om_orphan_card",
+            build_interrupted_card("任务已中断（服务已重启或原执行连接已结束）。"),
+        )
+    ]
+
+
+async def test_stop_card_action_does_not_overwrite_already_completed_card(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    codex = FakeCodex(AgentResult("completed", "完整结果报告"))
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        codex,  # type: ignore[arg-type]
+    )
+    await service.handle_message(event("分析结果", message_id="om_done"))
+    updates_before = len(feishu.card_updates)
+
+    codex.interrupt_result = False
+    late_stop = CardActionEvent(
+        "evt_late_stop",
+        "ou_allowed",
+        "card_1",
+        "oc_1",
+        "button",
+        json.dumps({"action": "stop_codex", "request_message_id": "om_done"}),
+    )
+    await service.handle_card_action(late_stop)
+
+    assert len(feishu.card_updates) == updates_before
+    assert feishu.card_updates[-1] == ("card_1", build_result_card("完整结果报告"))
+
+
+async def test_stop_card_action_shows_immediate_stopping_feedback_while_running(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    in_turn = asyncio.Event()
+    allow_exit = asyncio.Event()
+
+    class BlockingCodex(FakeCodex):
+        async def run(self, chat_id: str, query: str, **kwargs: object) -> AgentResult:
+            del chat_id, query, kwargs
+            in_turn.set()
+            await allow_exit.wait()
+            return AgentResult("interrupted", "任务已中断。", exit_code=130)
+
+    codex = BlockingCodex()
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        codex,  # type: ignore[arg-type]
+    )
+    msg_task = asyncio.create_task(service.handle_message(event("长任务", message_id="om_live")))
+    await asyncio.wait_for(in_turn.wait(), timeout=2)
+    feishu.card_update_attempted.clear()
+
+    stop_action = CardActionEvent(
+        "evt_live_stop",
+        "ou_allowed",
+        "card_1",
+        "oc_1",
+        "button",
+        json.dumps({"action": "stop_codex", "request_message_id": "om_live"}),
+    )
+    await service.handle_card_action(stop_action)
+    await asyncio.wait_for(feishu.card_update_attempted.wait(), timeout=2)
+
+    # Immediate feedback card renders "Buddy 正在停止" without the danger stop button
+    stopping_card_id, stopping_card = feishu.card_updates[-1]
+    assert stopping_card_id == "card_1"
+    assert stopping_card["header"]["title"]["content"] == "Buddy 正在停止"  # type: ignore[index]
+    assert all(
+        el.get("element_id") != "stop_task"
+        for el in stopping_card["body"]["elements"]  # type: ignore[index]
+    )
+
+    allow_exit.set()
+    await asyncio.wait_for(msg_task, timeout=2)
+    assert feishu.card_updates[-1] == ("card_1", build_interrupted_card())
+
+
+async def test_gateway_shutdown_cancellation_closes_progress_card(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    in_turn = asyncio.Event()
+
+    class ForeverCodex(FakeCodex):
+        async def run(self, chat_id: str, query: str, **kwargs: object) -> AgentResult:
+            del chat_id, query, kwargs
+            in_turn.set()
+            await asyncio.Future()
+            return AgentResult("completed", "never")
+
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        ForeverCodex(),  # type: ignore[arg-type]
+    )
+    msg_task = asyncio.create_task(
+        service.handle_message(event("将被服务重启打断的任务", message_id="om_shutdown"))
+    )
+    await asyncio.wait_for(in_turn.wait(), timeout=2)
+
+    msg_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await msg_task
+
+    assert feishu.card_updates[-1] == (
+        "card_1",
+        build_interrupted_card("Gateway 服务重启或停止，当前任务已中断。"),
+    )
+    assert feishu.reactions_removed == [
+        ("om_shutdown", "reaction_1"),
+        ("om_shutdown", "reaction_2"),
+    ]
+
+
 async def test_unauthorized_stop_card_action_is_ignored(tmp_path: Path) -> None:
     config = settings(tmp_path)
     repository = Repository(config.database_path)

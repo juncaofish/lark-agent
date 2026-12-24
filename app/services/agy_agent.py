@@ -5,14 +5,15 @@ import logging
 import mimetypes
 import secrets
 import time
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.config import Settings
 from app.database import Repository
 from app.models import AgentResult
 from app.services.agy_acp_server import AgyAcpServer
-from app.services.codex_agent import _format_chat_context
+from app.services.codex_agent import _acquire_with_cancel, _format_chat_context
 from app.services.codex_app_server import (
     AppServerError,
     ProgressCallback,
@@ -33,6 +34,7 @@ class ActiveAgyTurn:
     turn_id: str = ""
     cancel_requested: bool = False
     interrupt_sent: bool = False
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class AgyAgent:
@@ -49,7 +51,7 @@ class AgyAgent:
         self._chat_locks: dict[str, asyncio.Lock] = {}
         self._loaded_sessions: set[str] = set()
         self._session_models: dict[str, str] = {}
-        self._active_turns: dict[str, ActiveAgyTurn] = {}
+        self._active_turns: dict[str, list[ActiveAgyTurn]] = {}
         agent_dir = settings.codex_agent_dir.resolve()
         self._developer_instructions = (agent_dir / "AGENTS.md").read_text()
 
@@ -66,9 +68,10 @@ class AgyAgent:
         self._session_models.clear()
 
     async def reset(self, chat_id: str) -> bool:
-        active = self._active_turns.get(chat_id)
-        if active:
+        turns = list(self._active_turns.get(chat_id, ()))
+        for active in turns:
             active.cancel_requested = True
+            active.cancel_event.set()
             if active.session_id and not active.interrupt_sent:
                 await self._interrupt_active(active)
         async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
@@ -77,15 +80,36 @@ class AgyAgent:
                 self._loaded_sessions.discard(session_id)
                 self._session_models.pop(session_id, None)
                 await self.acp_server.close_session(session_id)
-            return session_id is not None or active is not None
+            return session_id is not None or bool(turns)
+
+    def _find_matching_turns(
+        self, chat_id: str, request_id: str | None = None
+    ) -> list[ActiveAgyTurn]:
+        if chat_id:
+            candidates = list(self._active_turns.get(chat_id, ()))
+            if request_id is None:
+                return candidates
+            matched = [item for item in candidates if item.request_id == request_id]
+            if matched:
+                return matched
+        if not request_id:
+            return []
+        return [
+            item
+            for turns in self._active_turns.values()
+            for item in turns
+            if item.request_id == request_id
+        ]
 
     async def interrupt(self, chat_id: str, request_id: str | None = None) -> bool:
-        active = self._active_turns.get(chat_id)
-        if not active or (request_id is not None and active.request_id != request_id):
+        matched = self._find_matching_turns(chat_id, request_id)
+        if not matched:
             return False
-        active.cancel_requested = True
-        if active.session_id and not active.interrupt_sent:
-            await self._interrupt_active(active)
+        for active in matched:
+            active.cancel_requested = True
+            active.cancel_event.set()
+            if active.session_id and not active.interrupt_sent:
+                await self._interrupt_active(active)
         return True
 
     async def run(
@@ -100,12 +124,32 @@ class AgyAgent:
     ) -> AgentResult:
         target_model = model or self.settings.agy_model
         queued_at = time.monotonic()
-        async with self._chat_locks.setdefault(chat_id, asyncio.Lock()), self._semaphore:
+        active = ActiveAgyTurn(request_id=request_id)
+        chat_turns = self._active_turns.setdefault(chat_id, [])
+        chat_turns.append(active)
+        chat_lock = self._chat_locks.setdefault(chat_id, asyncio.Lock())
+        lock_acquired = False
+        sem_acquired = False
+        try:
+            lock_acquired = await _acquire_with_cancel(chat_lock, active.cancel_event)
+            if not lock_acquired:
+                return AgentResult(
+                    status="interrupted",
+                    message="任务已中断。",
+                    exit_code=130,
+                    duration_ms=round((time.monotonic() - queued_at) * 1000),
+                )
+            sem_acquired = await _acquire_with_cancel(self._semaphore, active.cancel_event)
+            if not sem_acquired or active.cancel_requested:
+                return AgentResult(
+                    status="interrupted",
+                    message="任务已中断。",
+                    exit_code=130,
+                    duration_ms=round((time.monotonic() - queued_at) * 1000),
+                )
             queue_ms = round((time.monotonic() - queued_at) * 1000)
             started = time.monotonic()
             session_id: str | None = None
-            active = ActiveAgyTurn(request_id=request_id)
-            self._active_turns[chat_id] = active
 
             async def turn_started(started_session_id: str, turn_id: str) -> None:
                 active.session_id = started_session_id
@@ -115,6 +159,14 @@ class AgyAgent:
 
             try:
                 session_id = await self._get_or_create_session(chat_id, target_model)
+                if active.cancel_requested:
+                    return AgentResult(
+                        status="interrupted",
+                        message="任务已中断。",
+                        exit_code=130,
+                        duration_ms=round((time.monotonic() - started) * 1000),
+                        thread_id=session_id,
+                    )
                 logger.info(
                     "agy_turn_start chat_id=%s session_id=%s model=%s queue_ms=%s",
                     chat_id,
@@ -158,9 +210,6 @@ class AgyAgent:
             except AppServerError as exc:
                 await self._discard_session(chat_id, session_id)
                 return self._server_failure(exc, chat_id, request_id, started)
-            finally:
-                if self._active_turns.get(chat_id) is active:
-                    self._active_turns.pop(chat_id, None)
 
             duration_ms = round((time.monotonic() - started) * 1000)
             await asyncio.to_thread(self.repository.record_agy_turn, chat_id)
@@ -191,6 +240,15 @@ class AgyAgent:
             return self._parse_result(
                 outcome.final_text, session_id, duration_ms, outcome.exit_codes
             )
+        finally:
+            with suppress(ValueError):
+                chat_turns.remove(active)
+            if not chat_turns and self._active_turns.get(chat_id) is chat_turns:
+                self._active_turns.pop(chat_id, None)
+            if sem_acquired:
+                self._semaphore.release()
+            if lock_acquired:
+                chat_lock.release()
 
     async def _interrupt_active(self, active: ActiveAgyTurn) -> None:
         active.interrupt_sent = True

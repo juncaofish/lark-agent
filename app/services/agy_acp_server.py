@@ -23,6 +23,8 @@ from app.services.progress import ProgressEvent, ToolActivity, assistant_text
 
 logger = logging.getLogger(__name__)
 
+CANCEL_GRACE_SECONDS = 10.0
+
 _EXIT_CODE_HEADER_RE = re.compile(
     r"^Command exited with code (-?\d+)\.\r?\n(?:\r?\nCommand output:\r?\n)?",
     re.DOTALL,
@@ -48,6 +50,7 @@ class _SessionTurnState:
     emitted_block_count: int = 0
     tool_started_at: dict[str, float] = field(default_factory=dict)
     exit_codes: list[int] = field(default_factory=list)
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
 
     def append_message_chunk(self, message_id: str, text: str) -> None:
         if not text:
@@ -88,9 +91,15 @@ class _SessionTurnState:
 
 
 class AgyAcpServer:
-    def __init__(self, agy_bin: str = "agy", disable_mcp_servers: bool = True):
+    def __init__(
+        self,
+        agy_bin: str = "agy",
+        disable_mcp_servers: bool = True,
+        cancel_grace_seconds: float = CANCEL_GRACE_SECONDS,
+    ):
         self.agy_bin = agy_bin
         self.disable_mcp_servers = disable_mcp_servers
+        self.cancel_grace_seconds = cancel_grace_seconds
         self._process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -256,6 +265,9 @@ class AgyAcpServer:
             await self.request("session/close", {"sessionId": session_id}, timeout=5)
 
     async def cancel_session(self, session_id: str) -> None:
+        state = self._active_sessions.get(session_id)
+        if state is not None:
+            state.cancel_event.set()
         await self.notify("session/cancel", {"sessionId": session_id})
 
     async def start_turn(
@@ -287,18 +299,32 @@ class AgyAcpServer:
             if on_started:
                 await on_started(session_id, turn_id)
             try:
-                result = await asyncio.wait_for(future, timeout=timeout)
+                result, forced_cancel = await _await_with_cancel_grace(
+                    future,
+                    state.cancel_event,
+                    timeout=timeout,
+                    cancel_grace_seconds=self.cancel_grace_seconds,
+                )
             except TimeoutError as exc:
                 with suppress(AppServerError):
                     await self.cancel_session(session_id)
                 raise TurnExecutionTimeout(session_id, turn_id, timeout) from exc
-            stop_reason = str(result.get("stopReason", "end_turn"))
-            if stop_reason in {"cancelled", "canceled", "interrupted"}:
+            if forced_cancel or result is None:
+                logger.warning(
+                    "agy_turn_cancel_grace_exceeded session_id=%s turn_id=%s grace_s=%s",
+                    session_id,
+                    turn_id,
+                    self.cancel_grace_seconds,
+                )
                 status = "interrupted"
-            elif stop_reason == "end_turn":
-                status = "completed"
             else:
-                status = stop_reason
+                stop_reason = str(result.get("stopReason", "end_turn"))
+                if stop_reason in {"cancelled", "canceled", "interrupted"}:
+                    status = "interrupted"
+                elif stop_reason == "end_turn":
+                    status = "completed"
+                else:
+                    status = stop_reason
             return AgyTurnOutcome(
                 session_id=session_id,
                 turn_id=turn_id,
@@ -433,6 +459,41 @@ class AgyAcpServer:
             line = raw_line.decode(errors="replace").rstrip()
             self._stderr_lines.append(line)
             logger.info("agy_acp: %s", line)
+
+
+async def _await_with_cancel_grace(
+    future: asyncio.Future[dict[str, object]],
+    cancel_event: asyncio.Event,
+    *,
+    timeout: float,
+    cancel_grace_seconds: float,
+) -> tuple[dict[str, object] | None, bool]:
+    if future.done():
+        return future.result(), False
+    if timeout <= 0:
+        raise TimeoutError
+    cancel_waiter = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {future, cancel_waiter},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            raise TimeoutError
+        if future in done:
+            return future.result(), False
+        try:
+            result = await asyncio.wait_for(
+                asyncio.shield(future), timeout=cancel_grace_seconds
+            )
+            return result, False
+        except TimeoutError:
+            return None, True
+    finally:
+        cancel_waiter.cancel()
+        with suppress(asyncio.CancelledError):
+            await cancel_waiter
 
 
 def _select_allow_option(params: dict[str, object]) -> str | None:
