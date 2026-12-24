@@ -12,6 +12,15 @@ from app.services.usage_service import BackendUsageSnapshot, QuotaBucket, UsageR
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
+# Feishu Card Schema 2.0 rejects payloads above 30 KB (30,720 bytes).
+# Keep serialized card JSON well below 30 KB (leaving headroom for outer
+# PATCH request wrapping and action buttons).
+CARD_MAX_JSON_BYTES = 27_500
+CARD_CONTENT_MAX_BYTES = 24_000
+_ACTIVITY_CARD_TARGET_BYTES = 25_500
+_OVERFLOW_NOTICE = "\n...[输出过长，后续内容已省略]"
+_FENCE_LINE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
 _BARE_FEISHU_DOCUMENT_URL = re.compile(
     r"(?<!\()https://(?:[a-zA-Z0-9-]+\.)?"
     r"(?:feishu\.cn|larksuite\.com|doubao\.com)/"
@@ -73,10 +82,15 @@ def build_result_card(
     authorization_id: str = "",
     progress: ProgressState | None = None,
     model_tag: str = "",
+    *,
+    chunk_index: int = 1,
+    total_chunks: int = 1,
+    include_actions: bool = True,
 ) -> dict[str, object]:
+    tag = f"已完成 · {chunk_index}/{total_chunks}" if total_chunks > 1 else "已完成"
     card = _card(
         title="Buddy 回复",
-        tag="已完成",
+        tag=tag,
         template="green",
         background="green-50",
         foreground="green",
@@ -86,37 +100,38 @@ def build_result_card(
     )
     if progress and progress.calls:
         _append_activity(card, progress, finished=True)
-    if authorization_url:
-        card["body"]["elements"].append(  # type: ignore[index]
-            {
-                "tag": "button",
-                "element_id": "authorize_user",
-                "text": {"tag": "plain_text", "content": "开通权限"},
-                "type": "primary_filled",
-                "width": "fill",
-                "behaviors": [{"type": "open_url", "default_url": authorization_url}],
-            }
-        )
-        if authorization_id:
+    if include_actions:
+        if authorization_url:
             card["body"]["elements"].append(  # type: ignore[index]
                 {
                     "tag": "button",
-                    "element_id": "complete_authorization",
-                    "text": {"tag": "plain_text", "content": "我已完成授权"},
-                    "type": "default",
+                    "element_id": "authorize_user",
+                    "text": {"tag": "plain_text", "content": "开通权限"},
+                    "type": "primary_filled",
                     "width": "fill",
-                    "behaviors": [
-                        {
-                            "type": "callback",
-                            "value": {
-                                "action": "complete_authorization",
-                                "authorization_id": authorization_id,
-                            },
-                        }
-                    ],
+                    "behaviors": [{"type": "open_url", "default_url": authorization_url}],
                 }
             )
-    _append_new_session_button(card)
+            if authorization_id:
+                card["body"]["elements"].append(  # type: ignore[index]
+                    {
+                        "tag": "button",
+                        "element_id": "complete_authorization",
+                        "text": {"tag": "plain_text", "content": "我已完成授权"},
+                        "type": "default",
+                        "width": "fill",
+                        "behaviors": [
+                            {
+                                "type": "callback",
+                                "value": {
+                                    "action": "complete_authorization",
+                                    "authorization_id": authorization_id,
+                                },
+                            }
+                        ],
+                    }
+                )
+        _append_new_session_button(card)
     return card
 
 
@@ -124,10 +139,15 @@ def build_interrupted_card(
     text: str = "任务已中断。",
     progress: ProgressState | None = None,
     model_tag: str = "",
+    *,
+    chunk_index: int = 1,
+    total_chunks: int = 1,
+    include_actions: bool = True,
 ) -> dict[str, object]:
+    tag = f"已中断 · {chunk_index}/{total_chunks}" if total_chunks > 1 else "已中断"
     card = _card(
         title="Buddy 已停止",
-        tag="已中断",
+        tag=tag,
         template="grey",
         background="grey-50",
         foreground="grey",
@@ -137,7 +157,8 @@ def build_interrupted_card(
     )
     if progress and progress.calls:
         _append_activity(card, progress, finished=True)
-    _append_new_session_button(card)
+    if include_actions:
+        _append_new_session_button(card)
     return card
 
 
@@ -489,7 +510,10 @@ def _append_activity(
         "tool_" + hashlib.sha256(call.item_id.encode()).hexdigest()[:15]: index
         for index, call in enumerate(calls)
     }
-    budget = min(18000, max(0, 27000 - len(json.dumps(card, ensure_ascii=False).encode())))
+    budget = min(
+        18000,
+        max(0, _ACTIVITY_CARD_TARGET_BYTES - len(json.dumps(card, ensure_ascii=False).encode())),
+    )
     for call in reversed(selected):
         label = labels.get(call.status, "— 未知状态")
         duration = ""
@@ -662,3 +686,127 @@ def _card(
 def _safe_markdown(text: str) -> str:
     escaped = html.escape(text, quote=False)
     return _BARE_FEISHU_DOCUMENT_URL.sub(r"[飞书文档](\g<0>)", escaped)
+
+
+def _markdown_json_bytes(text: str) -> int:
+    return len(json.dumps(_safe_markdown(text), ensure_ascii=False).encode("utf-8"))
+
+
+def _scan_open_fence(
+    text: str, initial: tuple[str, str] | None = None
+) -> tuple[str, str] | None:
+    active = initial
+    for line in text.splitlines():
+        match = _FENCE_LINE_RE.match(line)
+        if not match:
+            continue
+        marker, rest = match.group(1), match.group(2)
+        if active is None:
+            if marker[0] == "`" and "`" in rest:
+                continue
+            active = (marker[:20], rest.strip()[:40])
+        elif (
+            marker[0] == active[0][0]
+            and len(marker) >= len(active[0])
+            and not rest.strip()
+        ):
+            active = None
+    return active
+
+
+def _max_fitting_end(
+    text: str, start: int, prefix: str, budget_bytes: int
+) -> int:
+    low = start + 1
+    high = len(text)
+    best = start + 1
+    while low <= high:
+        mid = (low + high) // 2
+        if _markdown_json_bytes(prefix + text[start:mid]) <= budget_bytes:
+            best = mid
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
+
+
+def _prefer_natural_break(text: str, start: int, max_end: int) -> int:
+    if max_end >= len(text):
+        return len(text)
+    span = max_end - start
+    if span <= 40:
+        return max_end
+    floor = start + max(1, int(span * 0.7))
+    window = text[floor:max_end]
+    para_idx = window.rfind("\n\n")
+    if para_idx != -1:
+        return floor + para_idx + 1
+    line_idx = window.rfind("\n")
+    if line_idx != -1:
+        return floor + line_idx + 1
+    for sep in ("。", "；", "！", "？", ". ", "; ", "，", ", ", " "):
+        sep_idx = window.rfind(sep)
+        if sep_idx != -1:
+            return floor + sep_idx + len(sep)
+    return max_end
+
+
+def split_markdown_chunks(
+    text: str,
+    *,
+    max_bytes: int = CARD_CONTENT_MAX_BYTES,
+    max_chunks: int = 10,
+) -> list[str]:
+    """Split Markdown text into chunks that fit within a single Feishu card's byte budget.
+
+    Preserves paragraph/line boundaries when possible and automatically closes/reopens
+    fenced code blocks across chunk boundaries so Markdown rendering stays valid.
+    """
+    max_chunks = max(1, max_chunks)
+    if not text or _markdown_json_bytes(text) <= max_bytes:
+        return [text]
+
+    chunks: list[str] = []
+    pos = 0
+    active_fence: tuple[str, str] | None = None
+    overflow_bytes = _markdown_json_bytes(_OVERFLOW_NOTICE)
+
+    while pos < len(text):
+        prefix = f"{active_fence[0]}{active_fence[1]}\n" if active_fence else ""
+        is_last_allowed = len(chunks) + 1 >= max_chunks
+        remaining = text[pos:]
+
+        if _markdown_json_bytes(prefix + remaining) <= max_bytes:
+            chunks.append(prefix + remaining)
+            break
+
+        # Reserve headroom for an auto-closed code fence (and overflow notice on final cap).
+        has_fence = active_fence is not None or "```" in remaining or "~~~" in remaining
+        fence_reserve = 28 if has_fence else 0
+        extra_reserve = overflow_bytes if is_last_allowed else 0
+        budget = max(16, max_bytes - fence_reserve - extra_reserve)
+
+        raw_end = _max_fitting_end(text, pos, prefix, budget)
+        end = _prefer_natural_break(text, pos, raw_end)
+        if end <= pos:
+            end = raw_end
+
+        body = text[pos:end]
+        next_fence = _scan_open_fence(body, active_fence)
+        chunk = prefix + body
+        if next_fence is not None:
+            close_line = next_fence[0] if chunk.endswith("\n") else f"\n{next_fence[0]}"
+            chunk += close_line
+
+        if is_last_allowed and end < len(text):
+            chunk += _OVERFLOW_NOTICE
+            chunks.append(chunk)
+            break
+
+        chunks.append(chunk)
+        pos = end
+        active_fence = next_fence
+        if pos < len(text) and text[pos] == "\n":
+            pos += 1
+
+    return chunks or [text]

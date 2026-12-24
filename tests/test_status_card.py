@@ -1,8 +1,14 @@
+import json
+
+from app.services.progress import ProgressState, ToolActivity
 from app.services.status_card import (
+    CARD_CONTENT_MAX_BYTES,
+    CARD_MAX_JSON_BYTES,
     build_interrupted_card,
     build_new_session_card,
     build_progress_card,
     build_result_card,
+    split_markdown_chunks,
 )
 
 
@@ -131,3 +137,100 @@ def test_result_card_labels_bare_feishu_document_link() -> None:
 
     details = card["body"]["elements"][0]["content"]  # type: ignore[index]
     assert details == "[飞书文档](https://example.feishu.cn/wiki/abc123)"
+
+
+def test_single_card_fits_up_to_card_byte_limit_without_splitting() -> None:
+    # 7,000 Chinese chars (~21 KB UTF-8) exceeded the old 3,500-char limit,
+    # but fits comfortably inside one Feishu 30 KB card even with tool panels and buttons.
+    long_text = "这是一段完整的分析报告内容。\n" * 500
+    assert len(long_text) == 7500
+
+    chunks = split_markdown_chunks(long_text)
+    assert chunks == [long_text]
+
+    progress = ProgressState()
+    for idx in range(5):
+        progress.update(
+            ToolActivity(
+                item_id=f"call_{idx}",
+                name="执行命令：pytest",
+                status="completed",
+                arguments="pytest -q",
+                output="passed\n" * 40,
+                exit_code=0,
+                duration_ms=120,
+            )
+        )
+    card = build_result_card(
+        chunks[0],
+        authorization_url="https://accounts.feishu.cn/authorize",
+        authorization_id="auth_1",
+        progress=progress,
+        model_tag="Carbon (Medium)",
+    )
+    serialized = json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert len(serialized) <= CARD_MAX_JSON_BYTES
+    assert len(serialized) < 30_720
+
+
+def test_split_markdown_chunks_splits_over_limit_and_stays_under_30kb() -> None:
+    paragraph = "第{i}段：飞书卡片单卡总负载上限为30KB，超出后应自动分片发送而非截断。"
+    full_text = "\n\n".join(paragraph.format(i=i) for i in range(1, 501))
+    assert len(full_text) > 16_000
+
+    chunks = split_markdown_chunks(full_text)
+    assert len(chunks) >= 3
+
+    for idx, chunk in enumerate(chunks, start=1):
+        is_last = idx == len(chunks)
+        card = build_result_card(
+            chunk,
+            chunk_index=idx,
+            total_chunks=len(chunks),
+            include_actions=is_last,
+        )
+        serialized = json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        assert len(serialized) <= CARD_MAX_JSON_BYTES
+        tag_text = card["header"]["text_tag_list"][0]["text"]["content"]  # type: ignore[index]
+        assert tag_text == f"已完成 · {idx}/{len(chunks)}"
+        element_ids = [el.get("element_id") for el in card["body"]["elements"]]  # type: ignore[index]
+        if is_last:
+            assert "new_session" in element_ids
+        else:
+            assert "new_session" not in element_ids
+
+    reconstructed = "\n".join(chunks)
+    assert "第1段：" in reconstructed
+    assert "第500段：" in reconstructed
+    assert "输出已截断" not in reconstructed
+
+
+def test_split_markdown_chunks_closes_and_reopens_fenced_code_blocks() -> None:
+    code_lines = [f"def func_{i}() -> int:\n    return {i}" for i in range(400)]
+    markdown = "下面是完整代码：\n\n```python\n" + "\n".join(code_lines) + "\n```\n\n代码结束。"
+
+    chunks = split_markdown_chunks(markdown, max_bytes=4000)
+    assert len(chunks) >= 3
+    # First chunk opens ```python and must auto-close with ```
+    assert "```python\n" in chunks[0]
+    assert chunks[0].rstrip().endswith("```")
+    # Middle chunks must reopen ```python and auto-close with ```
+    for middle in chunks[1:-1]:
+        assert middle.startswith("```python\n")
+        assert middle.rstrip().endswith("```")
+    # Last chunk reopens ```python (if code spilled into it) and contains trailing text
+    assert "代码结束。" in chunks[-1]
+    for chunk in chunks:
+        assert len(json.dumps(chunk, ensure_ascii=False).encode("utf-8")) <= 4000
+
+
+def test_split_markdown_chunks_caps_at_max_chunks_with_overflow_notice() -> None:
+    huge = ("超长日志输出行 " * 20 + "\n") * 500
+    chunks = split_markdown_chunks(huge, max_bytes=CARD_CONTENT_MAX_BYTES, max_chunks=2)
+
+    assert len(chunks) == 2
+    assert chunks[-1].endswith("...[输出过长，后续内容已省略]")
+    for chunk in chunks:
+        card = build_result_card(chunk, chunk_index=1, total_chunks=2)
+        serialized = json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        assert len(serialized) <= CARD_MAX_JSON_BYTES

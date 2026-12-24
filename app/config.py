@@ -52,7 +52,9 @@ class Settings(BaseSettings):
     internal_menu_actions_url: str = "http://127.0.0.1:20020/internal/menu-actions"
     command_timeout_seconds: int = Field(default=120, ge=1, le=1800)
     max_concurrent_commands: int = Field(default=2, ge=1, le=10)
-    max_reply_chars: int = Field(default=3500, ge=500, le=10000)
+    card_max_bytes: int = Field(default=24000, ge=2000, le=26000)
+    max_reply_chunks: int = Field(default=10, ge=1, le=50)
+    max_reply_chars: int = Field(default=24000, ge=500, le=200000)
     approval_ttl_seconds: int = Field(default=600, ge=60, le=3600)
     database_path: Path = Path("data/gateway.db")
     memory_dir: Path = Path("memory")
