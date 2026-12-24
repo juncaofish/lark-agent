@@ -43,7 +43,10 @@ class CodexAgent:
         self._semaphore = asyncio.Semaphore(settings.codex_max_concurrent)
         self._chat_locks: dict[str, asyncio.Lock] = {}
         self._loaded_threads: set[str] = set()
+        self._thread_models: dict[str, str] = {}
         self._active_turns: dict[str, ActiveTurn] = {}
+        self._cached_models: tuple[tuple[str, str], ...] = ()
+        self._cached_models_at: float = 0.0
         agent_dir = settings.codex_agent_dir.resolve()
         self._output_schema = json.loads((agent_dir / "response.schema.json").read_text())
         self._developer_instructions = (agent_dir / "AGENTS.md").read_text()
@@ -58,6 +61,39 @@ class CodexAgent:
     async def stop(self) -> None:
         await self.app_server.stop()
         self._loaded_threads.clear()
+        self._thread_models.clear()
+
+    async def list_models(
+        self, *, only_if_ready: bool = False, ttl_seconds: float = 300.0
+    ) -> tuple[tuple[str, str], ...]:
+        now = time.monotonic()
+        if self._cached_models and (now - self._cached_models_at) < ttl_seconds:
+            return self._cached_models
+        if only_if_ready and not self.app_server.is_ready:
+            return self._cached_models
+        try:
+            response = await self.app_server.request("model/list", {}, timeout=5)
+        except Exception:
+            logger.debug("codex_model_list_unavailable", exc_info=True)
+            return self._cached_models
+        raw_items = response.get("data")
+        if not isinstance(raw_items, list):
+            return self._cached_models
+        parsed: list[tuple[str, str]] = []
+        for entry in raw_items:
+            if not isinstance(entry, dict) or entry.get("hidden") is True:
+                continue
+            model_id = entry.get("id") or entry.get("model")
+            display = entry.get("displayName") or model_id
+            if isinstance(model_id, str) and model_id:
+                parsed.append((model_id, str(display or model_id)))
+        if parsed:
+            self._cached_models = tuple(parsed)
+            self._cached_models_at = now
+        return self._cached_models
+
+    async def read_rate_limits(self) -> dict[str, object]:
+        return await self.app_server.request("account/rateLimits/read", {}, timeout=8)
 
     async def reset(self, chat_id: str) -> bool:
         active = self._active_turns.get(chat_id)
@@ -69,6 +105,7 @@ class CodexAgent:
             thread_id = await asyncio.to_thread(self.repository.delete_codex_thread, chat_id)
             if thread_id:
                 self._loaded_threads.discard(thread_id)
+                self._thread_models.pop(thread_id, None)
             return thread_id is not None or active is not None
 
     async def interrupt(self, chat_id: str, request_id: str | None = None) -> bool:
@@ -105,7 +142,8 @@ class CodexAgent:
                     await self._interrupt_active(active)
 
             try:
-                thread_id = await self._get_or_create_thread(chat_id, model=model)
+                target_model = model or self.settings.codex_model
+                thread_id = await self._get_or_create_thread(chat_id, model=target_model)
                 logger.info(
                     "codex_turn_start chat_id=%s thread_id=%s queue_ms=%s",
                     chat_id,
@@ -133,8 +171,12 @@ class CodexAgent:
                     "effort": self.settings.codex_reasoning_effort,
                     "outputSchema": self._output_schema,
                 }
-                if model and model != self.settings.codex_model:
-                    turn_params["model"] = model
+                previous_model = self._thread_models.get(thread_id)
+                if (model and model != self.settings.codex_model) or (
+                    previous_model is not None and previous_model != target_model
+                ):
+                    turn_params["model"] = target_model
+                self._thread_models[thread_id] = target_model
                 outcome = await self.app_server.start_turn(
                     turn_params,
                     timeout=self.settings.codex_timeout_seconds,
@@ -227,8 +269,10 @@ class CodexAgent:
         discarded = await asyncio.to_thread(self.repository.delete_codex_thread, chat_id)
         if thread_id:
             self._loaded_threads.discard(thread_id)
+            self._thread_models.pop(thread_id, None)
         if discarded:
             self._loaded_threads.discard(discarded)
+            self._thread_models.pop(discarded, None)
 
     async def _get_or_create_thread(self, chat_id: str, model: str | None = None) -> str:
         target_model = model or self.settings.codex_model
@@ -251,6 +295,7 @@ class CodexAgent:
                     timeout=60,
                 )
                 self._loaded_threads.add(thread_id)
+                self._thread_models[thread_id] = target_model
                 logger.info("codex_thread_resumed chat_id=%s thread_id=%s", chat_id, thread_id)
             except (AppServerError, TimeoutError):
                 logger.exception(
@@ -280,6 +325,7 @@ class CodexAgent:
             thread_id = thread["id"]
             await asyncio.to_thread(self.repository.save_codex_thread, chat_id, thread_id)
             self._loaded_threads.add(thread_id)
+            self._thread_models[thread_id] = target_model
             logger.info("codex_thread_created chat_id=%s thread_id=%s", chat_id, thread_id)
         return thread_id
 
