@@ -35,6 +35,7 @@ from app.services.status_card import (
     build_result_card,
     build_usage_card,
     build_usage_loading_card,
+    split_markdown_chunks,
 )
 from app.services.usage_service import UsageService, normalize_usage_scope
 
@@ -811,7 +812,7 @@ class GatewayService:
         await self._finish_status(
             event.message_id,
             status_message_id,
-            self._truncate(result.message),
+            result.message,
             reactions=reactions,
             interrupted=interrupted,
             authorization_url=authorization_url,
@@ -889,6 +890,39 @@ class GatewayService:
             logger.exception("failed to create status reply message_id=%s", reply_to_message_id)
             return None
 
+    def _build_final_card(
+        self,
+        chunk: str,
+        *,
+        interrupted: bool,
+        authorization_url: str = "",
+        authorization_id: str = "",
+        progress: ProgressState | None = None,
+        model_tag: str = "",
+        chunk_index: int = 1,
+        total_chunks: int = 1,
+        include_actions: bool = True,
+    ) -> dict[str, object]:
+        if interrupted:
+            return build_interrupted_card(
+                chunk,
+                progress,
+                model_tag=model_tag,
+                chunk_index=chunk_index,
+                total_chunks=total_chunks,
+                include_actions=include_actions,
+            )
+        return build_result_card(
+            chunk,
+            authorization_url,
+            authorization_id,
+            progress,
+            model_tag=model_tag,
+            chunk_index=chunk_index,
+            total_chunks=total_chunks,
+            include_actions=include_actions,
+        )
+
     async def _finish_status(
         self,
         reply_to_message_id: str,
@@ -903,26 +937,69 @@ class GatewayService:
     ) -> None:
         if progress is not None:
             progress.finish(interrupted)
-        final_message_id = status_message_id
+        chunks = split_markdown_chunks(
+            text,
+            max_bytes=self.settings.card_max_bytes,
+            max_chunks=self.settings.max_reply_chunks,
+        )
+        total = len(chunks)
+        first_is_last = total == 1
+        final_message_id: str | None = None
+        use_cards = False
+
         if status_message_id:
             try:
-                card = (
-                    build_interrupted_card(text, progress, model_tag=model_tag)
-                    if interrupted
-                    else build_result_card(
-                        text,
-                        authorization_url,
-                        authorization_id,
-                        progress,
-                        model_tag=model_tag,
-                    )
+                card = self._build_final_card(
+                    chunks[0],
+                    interrupted=interrupted,
+                    authorization_url=authorization_url if first_is_last else "",
+                    authorization_id=authorization_id if first_is_last else "",
+                    progress=progress,
+                    model_tag=model_tag,
+                    chunk_index=1,
+                    total_chunks=total,
+                    include_actions=first_is_last,
                 )
                 await self.feishu.update_card(status_message_id, card)
+                final_message_id = status_message_id
+                use_cards = True
             except Exception:
                 logger.exception("failed to finalize status message_id=%s", status_message_id)
-                final_message_id = None
+
         if not final_message_id:
-            final_message_id = await self.feishu.reply_text(reply_to_message_id, text)
+            first_text = f"[1/{total}]\n{chunks[0]}" if total > 1 else chunks[0]
+            final_message_id = await self.feishu.reply_text(reply_to_message_id, first_text)
+
+        for idx, chunk in enumerate(chunks[1:], start=2):
+            is_last = idx == total
+            if use_cards:
+                try:
+                    cont_card = self._build_final_card(
+                        chunk,
+                        interrupted=interrupted,
+                        authorization_url=authorization_url if is_last else "",
+                        authorization_id=authorization_id if is_last else "",
+                        progress=None,
+                        model_tag=model_tag,
+                        chunk_index=idx,
+                        total_chunks=total,
+                        include_actions=is_last,
+                    )
+                    final_message_id = await self.feishu.reply_card(
+                        reply_to_message_id, cont_card
+                    )
+                    continue
+                except Exception:
+                    logger.exception(
+                        "failed to send continuation card chunk=%s/%s message_id=%s",
+                        idx,
+                        total,
+                        reply_to_message_id,
+                    )
+            final_message_id = await self.feishu.reply_text(
+                reply_to_message_id, f"[{idx}/{total}]\n{chunk}"
+            )
+
         await asyncio.gather(
             *(self._add_reaction(final_message_id, reaction) for reaction in reactions)
         )
@@ -957,15 +1034,32 @@ class GatewayService:
                 f"有效期：{self.settings.approval_ttl_seconds // 60} 分钟",
             )
             return
-        error_text = self._format_result(result)
+        output_text = self._format_result(result)
+        chunks = split_markdown_chunks(
+            output_text,
+            max_bytes=self.settings.card_max_bytes,
+            max_chunks=self.settings.max_reply_chunks,
+        )
+        total = len(chunks)
         authorization_url, authorization_id = await self._authorization_for_error(result.stderr)
         if authorization_url:
-            await self.feishu.reply_card(
-                event.message_id,
-                build_result_card(error_text, authorization_url, authorization_id),
-            )
+            for idx, chunk in enumerate(chunks, start=1):
+                is_last = idx == total
+                await self.feishu.reply_card(
+                    event.message_id,
+                    build_result_card(
+                        chunk,
+                        authorization_url if is_last else "",
+                        authorization_id if is_last else "",
+                        chunk_index=idx,
+                        total_chunks=total,
+                        include_actions=is_last,
+                    ),
+                )
         else:
-            await self.feishu.reply_text(event.message_id, error_text)
+            for idx, chunk in enumerate(chunks, start=1):
+                body = f"[{idx}/{total}]\n{chunk}" if total > 1 else chunk
+                await self.feishu.reply_text(event.message_id, body)
 
     async def _authorization_for_error(self, text: str) -> tuple[str, str]:
         scopes = _missing_scopes(text)
@@ -1003,16 +1097,7 @@ class GatewayService:
             text = result.stdout or "命令执行成功（无输出）"
         else:
             text = _cli_error(result) or f"命令失败，退出码 {result.exit_code}"
-        suffix = f"\n\n耗时：{result.duration_ms}ms"
-        available = self.settings.max_reply_chars - len(suffix)
-        if len(text) > available:
-            text = text[: max(0, available - 16)] + "\n...[输出已截断]"
-        return text + suffix
-
-    def _truncate(self, text: str) -> str:
-        if len(text) <= self.settings.max_reply_chars:
-            return text
-        return text[: self.settings.max_reply_chars - 16] + "\n...[输出已截断]"
+        return f"{text}\n\n耗时：{result.duration_ms}ms"
 
 
 def _confirmation_error(result: CommandResult) -> dict[str, object] | None:
