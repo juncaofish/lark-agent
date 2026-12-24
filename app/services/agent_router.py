@@ -76,6 +76,25 @@ class AgentRouter:
         agy_interrupted = await self.agy_agent.interrupt(chat_id, request_id)
         return codex_interrupted or agy_interrupted
 
+    async def list_live_models(
+        self,
+    ) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
+        codex_models: tuple[tuple[str, str], ...] = ()
+        list_fn = getattr(self.codex_agent, "list_models", None)
+        if callable(list_fn):
+            codex_models = await list_fn(only_if_ready=True)
+        agy_models: tuple[tuple[str, str], ...] = ()
+        acp_server = getattr(self.agy_agent, "acp_server", None)
+        if acp_server is not None:
+            agy_models = tuple(getattr(acp_server, "available_models", ()) or ())
+        return codex_models, agy_models
+
+    async def read_codex_rate_limits(self) -> dict[str, object]:
+        read_fn = getattr(self.codex_agent, "read_rate_limits", None)
+        if callable(read_fn):
+            return await read_fn()
+        raise RuntimeError("Codex 额度接口未初始化")
+
     async def run(
         self,
         chat_id: str,

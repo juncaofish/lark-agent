@@ -17,11 +17,14 @@ from app.services.feishu_client import FeishuClient
 from app.services.gateway_restarter import GatewayRestarter
 from app.services.memory import MemoryService
 from app.services.model_catalog import (
+    ModelCatalogView,
     ModelOption,
     build_model_catalog,
+    build_model_catalog_view,
     default_model_option,
     describe_selection,
     resolve_model_selection,
+    search_model_options,
 )
 from app.services.progress import ProgressEvent, ProgressState
 from app.services.status_card import (
@@ -30,24 +33,27 @@ from app.services.status_card import (
     build_new_session_card,
     build_progress_card,
     build_result_card,
+    build_usage_card,
+    build_usage_loading_card,
 )
+from app.services.usage_service import UsageService, normalize_usage_scope
 
 logger = logging.getLogger(__name__)
 
 HELP_TEXT = """可用格式：
+/model [模型名或别名]（或 /models）
+/usage [codex|agy]
+/new · /stop · /status · /help
 lark <domain> <command> [flags]
-lark status
 lark confirm <token>
-模型 / model [模型名或别名]
-新会话 / 重启会话
-停止 / 取消
 
 示例：
+/model
+/model 6.3 / /model opus-high / /model neon-high / /model default
+/usage
 lark whoami
 lark calendar +agenda
-lark task +get-my-tasks
-lark 帮我看看今天有哪些日程
-model agy / model codex / model neon-high
+帮我看看今天有哪些日程
 
 认证、配置、event、raw api 和直接 --yes 已禁用。高风险操作会返回确认 token。"""
 
@@ -61,6 +67,7 @@ class GatewayService:
         feishu: FeishuClient,
         codex: CodexAgent,
         restarter: GatewayRestarter | None = None,
+        usage: UsageService | None = None,
     ):
         self.settings = settings
         self.repository = repository
@@ -68,8 +75,21 @@ class GatewayService:
         self.feishu = feishu
         self.codex = codex
         self.restarter = restarter or GatewayRestarter(settings.lark_profile)
+        self.usage = usage or UsageService(
+            agy_bin=settings.agy_bin,
+            codex_reader=self._resolve_codex_rate_limit_reader(),
+        )
         self.memory = MemoryService(settings, repository, codex)
         self._pending_authorizations: dict[str, str] = {}
+
+    def _resolve_codex_rate_limit_reader(self):
+        router_fn = getattr(self.codex, "read_codex_rate_limits", None)
+        if callable(router_fn):
+            return router_fn
+        direct_fn = getattr(self.codex, "read_rate_limits", None)
+        if callable(direct_fn):
+            return direct_fn
+        return None
 
     async def handle_menu_action(self, event: MenuEvent) -> None:
         if event.operator_id not in self.settings.allowed_senders:
@@ -78,7 +98,14 @@ class GatewayService:
         is_model_preset = event.event_key.startswith("model:")
         if (
             event.event_key
-            not in {"pause_session", "new_session", "restart_service", "switch_model"}
+            not in {
+                "pause_session",
+                "new_session",
+                "restart_service",
+                "switch_model",
+                "usage",
+                "check_usage",
+            }
             and not is_model_preset
         ):
             return
@@ -101,6 +128,9 @@ class GatewayService:
             return
         if event.event_key == "switch_model" or is_model_preset:
             await self._handle_model_menu(event, preset_target)
+            return
+        if event.event_key in {"usage", "check_usage"}:
+            await self._handle_usage_menu(event)
             return
 
         chat_id = await asyncio.to_thread(self.repository.get_user_chat, event.operator_id)
@@ -166,13 +196,18 @@ class GatewayService:
             model_key = action.get("model_key")
             if not isinstance(model_key, str) or not model_key:
                 return
-            active, is_custom, notice = await self._apply_model_target(event.chat_id, model_key)
+            catalog_view = await self._model_catalog_view()
+            active, is_custom, notice, candidates = await self._apply_model_target(
+                event.chat_id, model_key, catalog_view=catalog_view
+            )
             card = build_model_card(
                 active,
                 build_model_catalog(self.settings),
                 is_custom=is_custom,
                 switched=not notice,
                 notice=notice,
+                catalog_view=catalog_view,
+                candidates=candidates,
             )
             await self.feishu.update_card(event.message_id, card)
             logger.info(
@@ -181,6 +216,40 @@ class GatewayService:
                 event.chat_id,
                 active.backend,
                 active.model,
+            )
+            return
+        if action.get("action") == "open_model_picker":
+            active, is_custom = await self._chat_model_selection(event.chat_id)
+            catalog_view = await self._model_catalog_view()
+            card = build_model_card(
+                active,
+                build_model_catalog(self.settings),
+                is_custom=is_custom,
+                catalog_view=catalog_view,
+            )
+            await self.feishu.update_card(event.message_id, card)
+            return
+        if action.get("action") == "refresh_usage":
+            raw_scope = str(action.get("scope") or "all")
+            scope, notice = normalize_usage_scope(raw_scope)
+            active, is_custom = await self._chat_model_selection(event.chat_id)
+            try:
+                await self.feishu.update_card(
+                    event.message_id,
+                    build_usage_loading_card(active, is_custom=is_custom, scope=scope),
+                )
+            except Exception:
+                logger.debug("usage_loading_card_update_skipped", exc_info=True)
+            report = await self.usage.fetch(scope)
+            await self.feishu.update_card(
+                event.message_id,
+                build_usage_card(active, report, is_custom=is_custom, notice=notice),
+            )
+            logger.info(
+                "card_usage_refreshed event_id=%s chat_id=%s scope=%s",
+                event.event_id,
+                event.chat_id,
+                scope,
             )
             return
         if action.get("action") == "reset_codex_session":
@@ -287,6 +356,10 @@ class GatewayService:
                 return
             if parsed.kind == "model":
                 await self._handle_model_command(event, parsed.query)
+                finished = True
+                return
+            if parsed.kind == "usage":
+                await self._handle_usage_command(event, parsed.query)
                 finished = True
                 return
             if parsed.kind == "confirm":
@@ -425,20 +498,54 @@ class GatewayService:
         backend, model = pref
         return describe_selection(backend, model, self.settings), True
 
+    async def _model_catalog_view(self) -> ModelCatalogView:
+        live_codex: tuple[tuple[str, str], ...] = ()
+        live_agy: tuple[tuple[str, str], ...] = ()
+        list_live = getattr(self.codex, "list_live_models", None)
+        if callable(list_live):
+            live_codex, live_agy = await list_live()
+        else:
+            list_codex = getattr(self.codex, "list_models", None)
+            if callable(list_codex):
+                live_codex = await list_codex(only_if_ready=True)
+        return build_model_catalog_view(
+            self.settings,
+            live_codex_models=live_codex,
+            live_agy_models=live_agy,
+        )
+
     async def _apply_model_target(
-        self, chat_id: str, raw_target: str
-    ) -> tuple[ModelOption, bool, str]:
+        self,
+        chat_id: str,
+        raw_target: str,
+        *,
+        catalog_view: ModelCatalogView | None = None,
+    ) -> tuple[ModelOption, bool, str, tuple[ModelOption, ...]]:
         normalized = raw_target.strip()
         if normalized.lower() in {"default", "reset"} or normalized in {"默认", "重置"}:
             await asyncio.to_thread(self.repository.delete_chat_model_preference, chat_id)
-            return default_model_option(self.settings), False, ""
-        resolved = resolve_model_selection(normalized, self.settings)
+            return default_model_option(self.settings), False, "", ()
+        extra_opts = catalog_view.all_options if catalog_view is not None else ()
+        resolved = resolve_model_selection(
+            normalized, self.settings, extra_options=extra_opts
+        )
         if resolved is None:
             active, is_custom = await self._chat_model_selection(chat_id)
+            candidates = search_model_options(
+                normalized, self.settings, extra_options=extra_opts
+            )
+            if len(candidates) > 1:
+                return (
+                    active,
+                    is_custom,
+                    f"找到 {len(candidates)} 个匹配 `{normalized}` 的模型，请点击下方按钮切换：",
+                    candidates,
+                )
             return (
                 active,
                 is_custom,
                 f"未识别的模型 `{normalized}`，请点击下方按钮或输入有效模型 ID。",
+                (),
             )
         await asyncio.to_thread(
             self.repository.save_chat_model_preference,
@@ -446,12 +553,14 @@ class GatewayService:
             resolved.backend,
             resolved.model,
         )
-        return resolved, True, ""
+        return resolved, True, "", ()
 
     async def _handle_model_command(self, event: MessageEvent, raw_target: str) -> None:
+        catalog_view = await self._model_catalog_view()
+        candidates: tuple[ModelOption, ...] = ()
         if raw_target.strip():
-            active, is_custom, notice = await self._apply_model_target(
-                event.chat_id, raw_target
+            active, is_custom, notice, candidates = await self._apply_model_target(
+                event.chat_id, raw_target, catalog_view=catalog_view
             )
             switched = not notice
         else:
@@ -464,11 +573,46 @@ class GatewayService:
             is_custom=is_custom,
             switched=switched,
             notice=notice,
+            catalog_view=catalog_view,
+            candidates=candidates,
         )
         await self.feishu.reply_card(event.message_id, card)
 
+    async def _handle_usage_command(self, event: MessageEvent, raw_query: str) -> None:
+        scope, notice = normalize_usage_scope(raw_query)
+        active, is_custom = await self._chat_model_selection(event.chat_id)
+        report = await self.usage.fetch(scope)
+        card = build_usage_card(
+            active,
+            report,
+            is_custom=is_custom,
+            notice=notice,
+        )
+        await self.feishu.reply_card(event.message_id, card)
+
+    async def _handle_usage_menu(self, event: MenuEvent) -> None:
+        chat_id = await asyncio.to_thread(self.repository.get_user_chat, event.operator_id)
+        if chat_id:
+            active, is_custom = await self._chat_model_selection(chat_id)
+        else:
+            active, is_custom = default_model_option(self.settings), False
+        report = await self.usage.fetch("all")
+        card = build_usage_card(active, report, is_custom=is_custom)
+        resolved_chat_id = await self.feishu.send_card_to_user(
+            event.operator_id, card, event.event_id
+        )
+        await asyncio.to_thread(
+            self.repository.save_user_chat, event.operator_id, resolved_chat_id
+        )
+        logger.info(
+            "menu_usage_action_processed event_id=%s operator_id=%s",
+            event.event_id,
+            event.operator_id,
+        )
+
     async def _handle_model_menu(self, event: MenuEvent, preset_target: str) -> None:
         chat_id = await asyncio.to_thread(self.repository.get_user_chat, event.operator_id)
+        catalog_view = await self._model_catalog_view()
         switched = False
         if preset_target:
             if preset_target.lower() in {"default", "reset"} or preset_target in {"默认", "重置"}:
@@ -479,7 +623,11 @@ class GatewayService:
                         self.repository.delete_chat_model_preference, chat_id
                     )
             else:
-                resolved = resolve_model_selection(preset_target, self.settings)
+                resolved = resolve_model_selection(
+                    preset_target,
+                    self.settings,
+                    extra_options=catalog_view.all_options,
+                )
                 assert resolved is not None
                 active = resolved
                 is_custom = True
@@ -501,6 +649,7 @@ class GatewayService:
             build_model_catalog(self.settings),
             is_custom=is_custom,
             switched=switched,
+            catalog_view=catalog_view,
         )
         resolved_chat_id = await self.feishu.send_card_to_user(
             event.operator_id, card, event.event_id

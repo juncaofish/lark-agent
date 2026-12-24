@@ -100,6 +100,7 @@ class AgyAcpServer:
         self._write_lock = asyncio.Lock()
         self._lifecycle_lock = asyncio.Lock()
         self._stderr_lines: deque[str] = deque(maxlen=20)
+        self.available_models: tuple[tuple[str, str], ...] = ()
 
     @property
     def is_ready(self) -> bool:
@@ -210,6 +211,7 @@ class AgyAcpServer:
         if self.disable_mcp_servers:
             params["mcpServers"] = []
         response = await self.request("session/new", params, timeout=60)
+        self._record_available_models(response)
         session_id = response.get("sessionId")
         if not isinstance(session_id, str) or not session_id:
             raise AppServerError("session/new returned no sessionId")
@@ -219,7 +221,26 @@ class AgyAcpServer:
         params: dict[str, object] = {"sessionId": session_id, "cwd": cwd}
         if self.disable_mcp_servers:
             params["mcpServers"] = []
-        await self.request("session/resume", params, timeout=60)
+        response = await self.request("session/resume", params, timeout=60)
+        self._record_available_models(response)
+
+    def _record_available_models(self, response: dict[str, object]) -> None:
+        models_obj = response.get("models")
+        if not isinstance(models_obj, dict):
+            return
+        raw_list = models_obj.get("availableModels")
+        if not isinstance(raw_list, list):
+            return
+        parsed: list[tuple[str, str]] = []
+        for entry in raw_list:
+            if not isinstance(entry, dict):
+                continue
+            model_id = entry.get("modelId")
+            name = entry.get("name")
+            if isinstance(model_id, str) and model_id:
+                parsed.append((model_id, str(name or model_id)))
+        if parsed:
+            self.available_models = tuple(parsed)
 
     async def set_model(self, session_id: str, model: str) -> None:
         await self.request(
