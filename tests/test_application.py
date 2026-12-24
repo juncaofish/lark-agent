@@ -10,6 +10,7 @@ from app.config import Settings
 from app.database import Repository
 from app.models import AgentResult, CardActionEvent, CommandResult, MenuEvent, MessageEvent
 from app.services.application import GatewayService
+from app.services.progress import ToolActivity
 from app.services.status_card import (
     build_interrupted_card,
     build_new_session_card,
@@ -1030,3 +1031,140 @@ async def test_checkmark_is_absent_while_working_and_added_on_completion(
     assert in_flight_reactions == [("om_1", "OnIt"), ("om_1", "Coffee")]
     assert feishu.reactions_removed == [("om_1", "reaction_1"), ("om_1", "reaction_2")]
     assert feishu.reactions_added[-1] == ("om_1", "CheckMark")
+
+
+async def test_medium_long_agent_reply_fits_single_card_without_truncation(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    # 6,000 Chinese chars (> old 3,500 limit, < 24 KB card content budget)
+    reply_text = "这是一段超过三千五百字但未超单卡上限的完整回复。" * 260
+    assert len(reply_text) == 6240
+    codex = FakeCodex(AgentResult("completed", reply_text, duration_ms=50))
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        codex,  # type: ignore[arg-type]
+    )
+
+    await service.handle_message(event("生成详细分析"))
+
+    # Only the initial progress card was created via reply_card; no extra continuation card.
+    assert len(feishu.card_replies) == 1
+    final_card_id, final_card = feishu.card_updates[-1]
+    assert final_card_id == "card_1"
+    final_markdown = final_card["body"]["elements"][0]["content"]  # type: ignore[index]
+    assert final_markdown == reply_text
+    assert "输出已截断" not in final_markdown
+
+
+async def test_very_long_agent_reply_splits_into_continuation_cards(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    feishu = FakeFeishu()
+    paragraphs = [
+        f"第 {idx} 节：这里是详细的架构设计与排查结论，确保完整送达不丢失任何关键段落。"
+        for idx in range(1, 520)
+    ]
+    full_reply = "\n\n".join(paragraphs)
+    assert len(full_reply) > 19_000
+    class ToolEmittingCodex(FakeCodex):
+        async def run(
+            self,
+            chat_id: str,
+            query: str,
+            request_id: str = "",
+            on_progress=None,
+            image_paths: tuple[Path, ...] = (),
+            chat_type: str = "",
+        ) -> AgentResult:
+            del chat_id, query, request_id, image_paths, chat_type
+            if on_progress:
+                on_progress(
+                    ToolActivity(
+                        item_id="tool_1",
+                        name="执行命令：git log",
+                        status="completed",
+                        exit_code=0,
+                        duration_ms=15,
+                    )
+                )
+            return self.result
+
+    codex = ToolEmittingCodex(AgentResult("completed", full_reply, duration_ms=80))
+    service = GatewayService(
+        config,
+        repository,
+        FakeRunner(CommandResult((), 0, "", "", 1)),
+        feishu,
+        codex,  # type: ignore[arg-type]
+    )
+
+    await service.handle_message(event("输出完整长篇报告"))
+
+    # card_1 is the initial progress card updated with chunk 1/N;
+    # card_2..card_N are continuation cards sent via reply_card.
+    total_chunks = len(feishu.card_replies)
+    assert total_chunks >= 3
+
+    _, first_final_card = feishu.card_updates[-1]
+    assert (
+        first_final_card["header"]["text_tag_list"][0]["text"]["content"]  # type: ignore[index]
+        == f"已完成 · 1/{total_chunks}"
+    )
+    first_ids = [el.get("element_id") for el in first_final_card["body"]["elements"]]  # type: ignore[index]
+    assert "tool_activity" in first_ids
+    assert "new_session" not in first_ids
+
+    all_contents = [first_final_card["body"]["elements"][0]["content"]]  # type: ignore[index]
+    for idx, (reply_to, cont_card) in enumerate(feishu.card_replies[1:], start=2):
+        assert reply_to == "om_1"
+        assert (
+            cont_card["header"]["text_tag_list"][0]["text"]["content"]  # type: ignore[index]
+            == f"已完成 · {idx}/{total_chunks}"
+        )
+        all_contents.append(cont_card["body"]["elements"][0]["content"])  # type: ignore[index]
+        cont_ids = [el.get("element_id") for el in cont_card["body"]["elements"]]  # type: ignore[index]
+        if idx == total_chunks:
+            assert "new_session" in cont_ids
+        else:
+            assert "new_session" not in cont_ids
+
+    joined = "\n".join(all_contents)
+    assert "第 1 节：" in joined
+    assert "第 519 节：" in joined
+    assert "输出已截断" not in joined
+    # Completion reactions are attached to the last continuation card
+    last_card_id = f"card_{total_chunks}"
+    assert (last_card_id, "DONE") in feishu.reactions_added
+    assert (last_card_id, "PARTY") in feishu.reactions_added
+
+
+async def test_long_cli_command_output_splits_instead_of_truncating(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    long_stdout = "\n".join(f"item-{i}: 飞书日程与文档记录详情数据条目" for i in range(700))
+    runner = FakeRunner(CommandResult(("calendar", "list"), 0, long_stdout, "", 35))
+    feishu = FakeFeishu()
+    service = GatewayService(config, repository, runner, feishu, FakeCodex())  # type: ignore[arg-type]
+
+    await service.handle_message(event("lark calendar list"))
+
+    assert len(feishu.replies) >= 2
+    assert feishu.replies[0][1].startswith(f"[1/{len(feishu.replies)}]\n")
+    combined = "\n".join(text for _, text in feishu.replies)
+    assert "item-0:" in combined
+    assert "item-699:" in combined
+    assert "耗时：35ms" in feishu.replies[-1][1]
+    assert "输出已截断" not in combined
