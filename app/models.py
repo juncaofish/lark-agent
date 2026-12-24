@@ -48,6 +48,9 @@ class CardActionEvent:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "CardActionEvent":
+        normalized = dict(payload)
+        if normalized.get("chat_id") is None:
+            normalized["chat_id"] = ""
         required = (
             "event_id",
             "operator_id",
@@ -56,10 +59,10 @@ class CardActionEvent:
             "action_tag",
             "action_value",
         )
-        missing = [key for key in required if not isinstance(payload.get(key), str)]
+        missing = [key for key in required if not isinstance(normalized.get(key), str)]
         if missing:
             raise ValueError(f"invalid card action fields: {', '.join(missing)}")
-        return cls(**{key: payload[key] for key in required})
+        return cls(**{key: normalized[key] for key in required})
 
 
 @dataclass(frozen=True)

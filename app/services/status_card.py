@@ -34,27 +34,48 @@ def build_progress_card(
     request_message_id: str = "",
     progress: ProgressState | None = None,
     model_tag: str = "",
+    *,
+    stopping: bool = False,
 ) -> dict[str, object]:
     elapsed_seconds = max(0, elapsed_seconds)
     hours, remainder = divmod(elapsed_seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
-    card = _card(
-        title="Buddy 正在处理",
-        tag="进行中",
-        template="blue",
-        background="blue-50",
-        foreground="blue",
-        focus=f"处理中 · 已用时 {hours:02d}:{minutes:02d}:{seconds:02d}",
-        details=_safe_markdown(steps[-1])
-        if steps
-        else (
-            "正在处理工具调用" if progress and progress.calls else "任务已接收，正在准备执行步骤"
-        ),
-        extra_tag=model_tag,
-    )
+    if stopping:
+        base_details = (
+            f"{_safe_markdown(steps[-1])}\n\n已收到停止请求，正在终止当前任务…"
+            if steps
+            else "已收到停止请求，正在终止当前任务…"
+        )
+        card = _card(
+            title="Buddy 正在停止",
+            tag="停止中",
+            template="orange",
+            background="orange-50",
+            foreground="orange",
+            focus=f"正在停止 · 已用时 {hours:02d}:{minutes:02d}:{seconds:02d}",
+            details=base_details,
+            extra_tag=model_tag,
+        )
+    else:
+        card = _card(
+            title="Buddy 正在处理",
+            tag="进行中",
+            template="blue",
+            background="blue-50",
+            foreground="blue",
+            focus=f"处理中 · 已用时 {hours:02d}:{minutes:02d}:{seconds:02d}",
+            details=_safe_markdown(steps[-1])
+            if steps
+            else (
+                "正在处理工具调用"
+                if progress and progress.calls
+                else "任务已接收，正在准备执行步骤"
+            ),
+            extra_tag=model_tag,
+        )
     if progress and progress.calls:
         _append_activity(card, progress)
-    if request_message_id:
+    if request_message_id and not stopping:
         card["body"]["elements"].append(  # type: ignore[index]
             {
                 "tag": "button",

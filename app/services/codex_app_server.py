@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[ProgressEvent], None]
 TurnStartedCallback = Callable[[str, str], Awaitable[None]]
 APP_SERVER_STREAM_LIMIT = 64 * 1024 * 1024
+CANCEL_GRACE_SECONDS = 10.0
 SENSITIVE_NAME = re.compile(
     r"(?:authorization|cookie|password|passwd|secret|token|api[_-]?key)", re.IGNORECASE
 )
@@ -49,14 +50,20 @@ class TurnOutcome:
 
 
 class CodexAppServer:
-    def __init__(self, disable_mcp_servers: bool = True):
+    def __init__(
+        self,
+        disable_mcp_servers: bool = True,
+        cancel_grace_seconds: float = CANCEL_GRACE_SECONDS,
+    ):
         self.disable_mcp_servers = disable_mcp_servers
+        self.cancel_grace_seconds = cancel_grace_seconds
         self._process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._request_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, object]]] = {}
         self._turn_waiters: dict[str, asyncio.Future[TurnOutcome]] = {}
+        self._turn_cancel_events: dict[str, asyncio.Event] = {}
         self._completed_turns: dict[str, TurnOutcome] = {}
         self._abandoned_turns: set[str] = set()
         self._agent_messages: dict[str, list[str]] = {}
@@ -131,6 +138,7 @@ class CodexAppServer:
         self._stderr_task = None
         self._completed_turns.clear()
         self._abandoned_turns.clear()
+        self._turn_cancel_events.clear()
 
     async def request(
         self, method: str, params: dict[str, object], timeout: int = 30
@@ -170,6 +178,7 @@ class CodexAppServer:
             if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
                 raise AppServerError("turn/start returned no turn id")
             turn_id = turn["id"]
+            cancel_event = self._turn_cancel_events.setdefault(turn_id, asyncio.Event())
             if on_started and isinstance(thread_id, str):
                 await on_started(thread_id, turn_id)
             if on_progress:
@@ -177,10 +186,15 @@ class CodexAppServer:
             completed = self._completed_turns.pop(turn_id, None)
             if completed:
                 return completed
-            future = asyncio.get_running_loop().create_future()
+            future: asyncio.Future[TurnOutcome] = asyncio.get_running_loop().create_future()
             self._turn_waiters[turn_id] = future
             try:
-                return await asyncio.wait_for(future, timeout=timeout)
+                outcome, forced_cancel = await _await_turn_with_cancel_grace(
+                    future,
+                    cancel_event,
+                    timeout=timeout,
+                    cancel_grace_seconds=self.cancel_grace_seconds,
+                )
             except TimeoutError as exc:
                 self._abandoned_turns.add(turn_id)
                 try:
@@ -195,16 +209,36 @@ class CodexAppServer:
                         thread_id,
                         turn_id,
                     )
-                raise TurnExecutionTimeout(thread_id, turn_id, timeout) from exc
+                raise TurnExecutionTimeout(str(thread_id), turn_id, timeout) from exc
+            if forced_cancel or outcome is None:
+                self._abandoned_turns.add(turn_id)
+                messages = self._agent_messages.get(turn_id, [])
+                logger.warning(
+                    "codex_turn_cancel_grace_exceeded thread_id=%s turn_id=%s grace_s=%s",
+                    thread_id,
+                    turn_id,
+                    self.cancel_grace_seconds,
+                )
+                return TurnOutcome(
+                    thread_id=str(thread_id or ""),
+                    turn_id=turn_id,
+                    status="interrupted",
+                    final_text=messages[-1] if messages else "",
+                )
+            return outcome
         finally:
             if turn_id:
                 self._turn_waiters.pop(turn_id, None)
+                self._turn_cancel_events.pop(turn_id, None)
                 self._agent_messages.pop(turn_id, None)
                 self._progress_callbacks.pop(turn_id, None)
             if on_progress and isinstance(thread_id, str):
                 self._thread_progress_callbacks.pop(thread_id, None)
 
     async def interrupt_turn(self, thread_id: str, turn_id: str) -> None:
+        cancel_event = self._turn_cancel_events.get(turn_id)
+        if cancel_event is not None:
+            cancel_event.set()
         await self.request(
             "turn/interrupt",
             {"threadId": thread_id, "turnId": turn_id},
@@ -346,6 +380,41 @@ class CodexAppServer:
             line = raw_line.decode(errors="replace").rstrip()
             self._stderr_lines.append(line)
             logger.info("codex_app_server: %s", line)
+
+
+async def _await_turn_with_cancel_grace(
+    future: asyncio.Future[TurnOutcome],
+    cancel_event: asyncio.Event,
+    *,
+    timeout: float,
+    cancel_grace_seconds: float,
+) -> tuple[TurnOutcome | None, bool]:
+    if future.done():
+        return future.result(), False
+    if timeout <= 0:
+        raise TimeoutError
+    cancel_waiter = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {future, cancel_waiter},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            raise TimeoutError
+        if future in done:
+            return future.result(), False
+        try:
+            outcome = await asyncio.wait_for(
+                asyncio.shield(future), timeout=cancel_grace_seconds
+            )
+            return outcome, False
+        except TimeoutError:
+            return None, True
+    finally:
+        cancel_waiter.cancel()
+        with suppress(asyncio.CancelledError):
+            await cancel_waiter
 
 
 def _progress_event(method: str, params: dict[str, object]) -> ProgressEvent | None:

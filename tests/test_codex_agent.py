@@ -308,6 +308,78 @@ async def test_interrupts_matching_active_request(tmp_path: Path) -> None:
     assert result.exit_code == 130
 
 
+async def test_interrupts_queued_turn_without_waiting_for_active_turn(
+    tmp_path: Path,
+) -> None:
+    settings = make_settings(tmp_path)
+    repository = Repository(settings.database_path)
+    repository.initialize()
+    server = FakeAppServer()
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def start_turn(params, timeout, on_progress=None, on_started=None):
+        del timeout, on_progress
+        thread_id = str(params["threadId"])
+        server.turn_thread_ids.append(thread_id)
+        turn_id = f"turn_{len(server.turn_thread_ids)}"
+        if on_started:
+            await on_started(thread_id, turn_id)
+        if turn_id == "turn_1":
+            first_started.set()
+            await release_first.wait()
+        return TurnOutcome(
+            thread_id,
+            turn_id,
+            "completed",
+            json.dumps({"status": "completed", "message": "完成"}),
+        )
+
+    server.start_turn = start_turn  # type: ignore[method-assign]
+    agent = CodexAgent(settings, repository, server)  # type: ignore[arg-type]
+
+    first = asyncio.create_task(agent.run("oc_1", "第一个请求", request_id="om_1"))
+    await first_started.wait()
+    second = asyncio.create_task(agent.run("oc_1", "第二个请求", request_id="om_2"))
+    await asyncio.sleep(0)
+
+    # Interrupt queued om_2 (even with empty chat_id fallback) while om_1 is still running
+    assert await agent.interrupt("", "om_2")
+    second_result = await asyncio.wait_for(second, timeout=1)
+    assert second_result.status == "interrupted"
+    assert second_result.exit_code == 130
+    assert server.turn_thread_ids == ["thread_1"]
+
+    release_first.set()
+    first_result = await first
+    assert first_result.status == "completed"
+
+
+async def test_codex_cancel_grace_unblocks_when_backend_never_completes() -> None:
+    server = CodexAppServer(cancel_grace_seconds=0.05)
+
+    async def request(method, params, timeout=30):
+        del params, timeout
+        if method == "turn/start":
+            return {"turn": {"id": "turn_hung"}}
+        return {}
+
+    server.request = request  # type: ignore[method-assign]
+
+    async def on_started(thread_id: str, turn_id: str) -> None:
+        asyncio.get_running_loop().call_later(
+            0.01,
+            lambda: asyncio.create_task(server.interrupt_turn(thread_id, turn_id)),
+        )
+
+    outcome = await asyncio.wait_for(
+        server.start_turn({"threadId": "thread_1"}, timeout=60, on_started=on_started),
+        timeout=1,
+    )
+    assert outcome.status == "interrupted"
+    assert "turn_hung" in server._abandoned_turns
+
+
 async def test_reset_interrupts_active_turn_and_deletes_thread(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     repository = Repository(settings.database_path)
