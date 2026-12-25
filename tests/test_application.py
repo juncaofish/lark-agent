@@ -135,8 +135,10 @@ class FakeRestarter:
 
 def settings(tmp_path: Path) -> Settings:
     return Settings(
+        _env_file=None,  # type: ignore[call-arg]
         allowed_senders=frozenset({"ou_allowed"}),
         admin_token=SecretStr("secret"),
+        agent_backend="codex",
         database_path=tmp_path / "gateway.db",
         worker_heartbeat_file=tmp_path / "heartbeat",
         worker_ready_file=tmp_path / "ready",

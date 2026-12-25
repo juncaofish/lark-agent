@@ -43,6 +43,7 @@ def _settings(tmp_path: Path, **overrides: object) -> Settings:
         encoding="utf-8",
     )
     params: dict[str, object] = {
+        "_env_file": None,
         "allowed_senders": frozenset({"ou_allowed"}),
         "admin_token": SecretStr("secret"),
         "database_path": tmp_path / "gateway.db",
@@ -256,11 +257,13 @@ def test_model_catalog_resolution(tmp_path: Path) -> None:
         "agy-carbon-medium",
         "agy-hydrogen-medium",
     ]
-    assert default_model_option(config).backend == "codex"
+    default_opt = default_model_option(config)
+    assert default_opt.backend == "agy"
+    assert default_opt.model == "gemini-4-neon-medium"
     agy_opt = resolve_model_selection("agy", config)
     assert agy_opt is not None
     assert agy_opt.backend == "agy"
-    assert agy_opt.model == "gemini-4-carbon-medium"
+    assert agy_opt.model == "gemini-4-neon-medium"
 
     neon_opt = resolve_model_selection("neon-high", config)
     assert neon_opt is not None
@@ -444,7 +447,13 @@ async def test_agent_router_switches_per_chat_and_isolates_sessions(tmp_path: Pa
     )
 
     res1 = await router.run("oc_1", "hello")
-    assert res1.message == f"codex:{config.codex_model}"
+    assert res1.message == "agy:gemini-4-neon-medium"
+
+    codex_option = resolve_model_selection("codex", config)
+    assert codex_option is not None
+    await router.set_chat_selection("oc_1", codex_option)
+    res_codex = await router.run("oc_1", "on_codex")
+    assert res_codex.message == f"codex:{config.codex_model}"
 
     agy_option = resolve_model_selection("agy-neon-high", config)
     assert agy_option is not None
@@ -469,7 +478,7 @@ async def test_agent_router_switches_per_chat_and_isolates_sessions(tmp_path: Pa
 
 @pytest.mark.asyncio
 async def test_cross_backend_incremental_bridge_and_reset_guardrails(tmp_path: Path) -> None:
-    config = _settings(tmp_path)
+    config = _settings(tmp_path, agent_backend="codex")
     repository = Repository(config.database_path)
     repository.initialize()
 
