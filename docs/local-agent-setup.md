@@ -122,7 +122,7 @@ codex login status
 
 不要把 API Key 写入项目 `.env`。
 
-如果本机同时安装了 `agy` CLI 并已完成登录，可在飞书会话中发送 `模型`（或 `model agy`、`model neon-high` 等）将该会话切换到 AGY ACP 引擎；也可在 `.env` 中通过 `GATEWAY_AGENT_BACKEND=agy`、`GATEWAY_AGY_BIN=agy`、`GATEWAY_AGY_MODEL=gemini-4-carbon-medium` 修改全局默认引擎与模型。
+如果本机同时安装了 `agy` CLI 并已完成登录，Gateway 默认使用 AGY ACP 引擎与 `gemini-4-neon-medium` 模型；可在飞书会话中发送 `/model`（或 `模型`、`model codex`、`model neon-high` 等）按会话切换引擎与模型，也可在 `.env` 中通过 `GATEWAY_AGENT_BACKEND=agy`、`GATEWAY_AGY_BIN=agy`、`GATEWAY_AGY_MODEL=gemini-4-neon-medium` 修改全局默认引擎与模型。
 
 ## 5. 初始化 Gateway
 
@@ -244,7 +244,7 @@ UV_DEFAULT_INDEX=https://pypi.org/simple make setup
 
 ### `/readyz` 中 `codex_app_server` 为 `false`
 
-当 `GATEWAY_AGENT_BACKEND=codex`（默认）时：
+当 `GATEWAY_AGENT_BACKEND=agy`（默认）时，检查 `agy` 可执行文件路径（`GATEWAY_AGY_BIN`）及 `agy login` 登录状态；当 `GATEWAY_AGENT_BACKEND=codex` 时：
 
 ```bash
 command -v codex
