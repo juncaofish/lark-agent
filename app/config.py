@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     )
     lark_identity: str = "user"
     lark_profile: str = ""
-    agent_backend: str = "codex"
+    agent_backend: str = "agy"
     codex_model: str = "gpt-5.6-sol"
     codex_reasoning_effort: str = "low"
     codex_sandbox: str = "danger-full-access"
@@ -46,7 +46,7 @@ class Settings(BaseSettings):
     codex_agent_dir: Path = Path("agent")
     codex_disable_mcp_servers: bool = True
     agy_bin: str = "agy"
-    agy_model: str = "gemini-4-carbon-medium"
+    agy_model: str = "gemini-4-neon-medium"
     internal_events_url: str = "http://127.0.0.1:20020/internal/events"
     internal_card_actions_url: str = "http://127.0.0.1:20020/internal/card-actions"
     internal_menu_actions_url: str = "http://127.0.0.1:20020/internal/menu-actions"

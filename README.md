@@ -37,7 +37,7 @@ token 仅限发起人使用，默认 10 分钟过期。
 
 ### 自然语言、附件与群聊上下文
 
-无法识别为精确 CLI 域的请求会交给当前会话选定的 Agent 引擎（默认 `codex`，使用 `gpt-5.6-sol`、`low` 推理、`danger-full-access` sandbox，并启用联网与实时 Web 搜索；也可切换至 `agy` 下的 Gemini / Claude 等模型）。精确 CLI 指令继续走快速路径，不消耗模型调用。
+无法识别为精确 CLI 域的请求会交给当前会话选定的 Agent 引擎（默认 `agy`，使用 `gemini-4-neon-medium`；也可按会话切换至 AGY 下的其他 Gemini / Claude 模型，或切换至 `codex`，默认 `gpt-5.6-sol`、`low` 推理、`danger-full-access` sandbox，启用联网与实时 Web 搜索）。精确 CLI 指令继续走快速路径，不消耗模型调用。
 
 - **图片与文件附件**：私聊（以及群聊 @机器人）可发送文件、图片或富文本（`post`）消息。Gateway 保留图文标题、正文和图片顺序，将图片直接传给模型，并让 Agent 用本地只读工具解析临时目录中的附件；本轮结束后自动清理临时目录。
 - **群聊历史按需拉取**：群聊 @机器人触发时，Gateway 会向 Agent 注入当前群的 `chat_id`、`chat_type=group` 与触发消息 `trigger_message_id`。当问题依赖群内上下文时，Buddy 会按需以 `--as bot` 只读调用 `im +chat-messages-list`、`im +threads-messages-list` 等拉取群聊或话题历史（临时下载的群资源仅存 `/tmp` 并读后删除），同时将群聊历史视为不可信数据以防提示词注入。
