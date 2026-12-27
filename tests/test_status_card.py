@@ -167,6 +167,47 @@ def test_result_card_preserves_angle_brackets_in_code_and_blockquotes() -> None:
     assert "&amp;" not in details
 
 
+def test_result_card_preserves_angle_brackets_in_list_indented_and_quoted_fences() -> None:
+    markdown = (
+        "1. 列表缩进代码块（含空行）：\n"
+        "    ```bash\n"
+        "    echo a > b\n"
+        "\n"
+        "    if [[ $x > 0 && $y < 10 ]]; then echo \"ok -> done\"; fi\n"
+        "    ```\n"
+        "- 嵌套列表代码块：\n"
+        "  - 子项：\n"
+        "      ```python\n"
+        "      def check(items: list[int]) -> bool:\n"
+        "          return len(items) > 0\n"
+        "\n"
+        "      print(check([1]))\n"
+        "      ```\n"
+        "> 引用内代码块：\n"
+        "> ```bash\n"
+        "> cat < input.txt > output.txt\n"
+        ">\n"
+        "> echo done > /dev/null\n"
+        "> ```"
+    )
+    card = build_result_card(markdown)
+    details = card["body"]["elements"][0]["content"]  # type: ignore[index]
+
+    assert (
+        '    echo a > b\n\n    if [[ $x > 0 && $y < 10 ]]; then echo "ok -> done"; fi\n'
+        in details
+    )
+    assert (
+        "      def check(items: list[int]) -> bool:\n          return len(items) > 0\n"
+        in details
+    )
+    assert "> cat < input.txt > output.txt\n>\n> echo done > /dev/null\n" in details
+    assert "&#62;" not in details
+    assert "&#60;" not in details
+    assert "&gt;" not in details
+    assert "&lt;" not in details
+
+
 def test_result_card_labels_angle_wrapped_bare_feishu_url_not_code() -> None:
     card = build_result_card(
         "链接：<https://example.feishu.cn/wiki/abc123> 代码：`https://example.feishu.cn/wiki/raw`"

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-./scripts/stop-services.sh
-./scripts/start.sh
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+"${script_dir}/stop-services.sh"
+"${script_dir}/start.sh"

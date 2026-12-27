@@ -18,7 +18,8 @@ CARD_MAX_JSON_BYTES = 27_500
 CARD_CONTENT_MAX_BYTES = 24_000
 _ACTIVITY_CARD_TARGET_BYTES = 25_500
 _OVERFLOW_NOTICE = "\n...[输出过长，后续内容已省略]"
-_FENCE_LINE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_LINE_RE = re.compile(r"^(?:[ \t]*>[ \t]*)*[ \t]*(`{3,}|~{3,})(.*)$")
+_PARAGRAPH_BREAK_RE = re.compile(r"\r?\n(?:[ \t]*>[ \t]*)?[ \t]*\r?\n")
 _BLOCKQUOTE_PREFIX_RE = re.compile(r"^( {0,3}>(?: ?(?: {0,3}>))*)(?:([ \t])|$)")
 _CODE_MENTION_TAG_RE = re.compile(r"<(/?(?:at|person)\b)", re.IGNORECASE)
 
@@ -735,7 +736,7 @@ def _escape_non_fenced_markdown(block: str) -> str:
         j = i + 1
         matched = False
         while j < len(runs):
-            if "\n\n" in block[runs[i].end() : runs[j].start()]:
+            if _PARAGRAPH_BREAK_RE.search(block[runs[i].end() : runs[j].start()]):
                 break
             if len(runs[j].group(0)) == k:
                 spans.append((runs[i].start(), runs[j].end()))
