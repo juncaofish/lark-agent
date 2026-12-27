@@ -1,5 +1,4 @@
 import hashlib
-import html
 import json
 import re
 import shlex
@@ -20,6 +19,8 @@ CARD_CONTENT_MAX_BYTES = 24_000
 _ACTIVITY_CARD_TARGET_BYTES = 25_500
 _OVERFLOW_NOTICE = "\n...[输出过长，后续内容已省略]"
 _FENCE_LINE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_BLOCKQUOTE_PREFIX_RE = re.compile(r"^( {0,3}>(?: ?(?: {0,3}>))*)(?:([ \t])|$)")
+_CODE_MENTION_TAG_RE = re.compile(r"<(/?(?:at|person)\b)", re.IGNORECASE)
 
 _BARE_FEISHU_DOCUMENT_URL = re.compile(
     r"(?<!\()https://(?:[a-zA-Z0-9-]+\.)?"
@@ -704,9 +705,108 @@ def _card(
     }
 
 
+def _escape_prose_segment(segment: str, *, at_line_start: bool) -> str:
+    if not segment:
+        return ""
+    out_lines: list[str] = []
+    for idx, line in enumerate(segment.split("\n")):
+        is_line_start = at_line_start if idx == 0 else True
+        bq_prefix = ""
+        rest = line
+        if is_line_start:
+            bq_match = _BLOCKQUOTE_PREFIX_RE.match(line)
+            if bq_match is not None:
+                bq_prefix = line[: bq_match.end()]
+                rest = line[bq_match.end() :]
+        rest = _BARE_FEISHU_DOCUMENT_URL.sub(r"[飞书文档](\g<0>)", rest)
+        rest = rest.replace("<", "&#60;").replace(">", "&#62;")
+        out_lines.append(bq_prefix + rest)
+    return "\n".join(out_lines)
+
+
+def _escape_non_fenced_markdown(block: str) -> str:
+    if not block:
+        return ""
+    runs = list(re.finditer(r"`+", block))
+    spans: list[tuple[int, int]] = []
+    i = 0
+    while i < len(runs):
+        k = len(runs[i].group(0))
+        j = i + 1
+        matched = False
+        while j < len(runs):
+            if "\n\n" in block[runs[i].end() : runs[j].start()]:
+                break
+            if len(runs[j].group(0)) == k:
+                spans.append((runs[i].start(), runs[j].end()))
+                i = j + 1
+                matched = True
+                break
+            j += 1
+        if not matched:
+            i += 1
+
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            at_start = cursor == 0 or block[cursor - 1] == "\n"
+            parts.append(
+                _escape_prose_segment(block[cursor:start], at_line_start=at_start)
+            )
+        parts.append(_CODE_MENTION_TAG_RE.sub(lambda m: f"<\u200b{m.group(1)}", block[start:end]))
+        cursor = end
+    if cursor < len(block):
+        at_start = cursor == 0 or block[cursor - 1] == "\n"
+        parts.append(_escape_prose_segment(block[cursor:], at_line_start=at_start))
+    return "".join(parts)
+
+
 def _safe_markdown(text: str) -> str:
-    escaped = html.escape(text, quote=False)
-    return _BARE_FEISHU_DOCUMENT_URL.sub(r"[飞书文档](\g<0>)", escaped)
+    """Escape Feishu Card 2.0 Markdown without corrupting code spans, fences, or blockquotes.
+
+    - Fenced code blocks and inline backtick code spans keep literal `<`, `>`, and `&`
+      (while neutralizing `<at` / `<person` tags with a zero-width join guard).
+    - Line-leading Markdown blockquote prefixes (`> `) are preserved.
+    - Prose `<` and `>` use Feishu Card 2.0 decimal numeric entities (`&#60;`, `&#62;`).
+    """
+    if not text:
+        return ""
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    prose_buf: list[str] = []
+    active_fence: tuple[str, int] | None = None
+
+    def _flush_prose() -> None:
+        if prose_buf:
+            out.append(_escape_non_fenced_markdown("".join(prose_buf)))
+            prose_buf.clear()
+
+    for raw_line in lines:
+        stripped_nl = raw_line.rstrip("\r\n")
+        match = _FENCE_LINE_RE.match(stripped_nl)
+        if active_fence is None:
+            if match is not None:
+                marker, rest = match.group(1), match.group(2)
+                if not (marker[0] == "`" and "`" in rest):
+                    _flush_prose()
+                    active_fence = (marker[0], len(marker))
+                    out.append(raw_line)
+                    continue
+            prose_buf.append(raw_line)
+        else:
+            out.append(_CODE_MENTION_TAG_RE.sub(lambda m: f"<\u200b{m.group(1)}", raw_line))
+            if match is not None:
+                marker, rest = match.group(1), match.group(2)
+                if (
+                    marker[0] == active_fence[0]
+                    and len(marker) >= active_fence[1]
+                    and not rest.strip()
+                ):
+                    active_fence = None
+
+    _flush_prose()
+    return "".join(out)
 
 
 def _markdown_json_bytes(text: str) -> int:
