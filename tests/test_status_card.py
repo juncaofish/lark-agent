@@ -138,7 +138,85 @@ def test_result_card_escapes_card_markup() -> None:
     elements = card["body"]["elements"]  # type: ignore[index]
     assert len(elements) == 2
     details = elements[0]["content"]
-    assert details == '完成 &lt;at id="all"&gt;&lt;/at&gt;'
+    assert details == '完成 &#60;at id="all"&#62;&#60;/at&#62;'
+
+
+def test_result_card_preserves_angle_brackets_in_code_and_blockquotes() -> None:
+    markdown = (
+        "> 引用提示：loss < 0.36 且吞吐 > 4000\n"
+        "行内代码：`<tool_call>`、`Step 50 -> 70`、`< 0.2%`、`>= 98.5%`\n"
+        "代码内防注入：`<at id=\"all\"></at>`\n"
+        "```bash\n"
+        "export A=1 && B=2\n"
+        "cat < in.txt > out.txt\n"
+        "```\n"
+        "普通正文：a < b 且 c > d，指向 A -> B\n"
+        ">= 98.5% 行首比较不被误判为引用"
+    )
+    card = build_result_card(markdown)
+    details = card["body"]["elements"][0]["content"]  # type: ignore[index]
+
+    assert details.startswith("> 引用提示：loss &#60; 0.36 且吞吐 &#62; 4000\n")
+    assert "`<tool_call>`、`Step 50 -> 70`、`< 0.2%`、`>= 98.5%`" in details
+    assert "`<\u200bat id=\"all\"><\u200b/at>`" in details
+    assert "export A=1 && B=2\ncat < in.txt > out.txt\n" in details
+    assert "普通正文：a &#60; b 且 c &#62; d，指向 A -&#62; B" in details
+    assert "\n&#62;= 98.5% 行首比较不被误判为引用" in details
+    assert "&lt;" not in details
+    assert "&gt;" not in details
+    assert "&amp;" not in details
+
+
+def test_result_card_preserves_angle_brackets_in_list_indented_and_quoted_fences() -> None:
+    markdown = (
+        "1. 列表缩进代码块（含空行）：\n"
+        "    ```bash\n"
+        "    echo a > b\n"
+        "\n"
+        "    if [[ $x > 0 && $y < 10 ]]; then echo \"ok -> done\"; fi\n"
+        "    ```\n"
+        "- 嵌套列表代码块：\n"
+        "  - 子项：\n"
+        "      ```python\n"
+        "      def check(items: list[int]) -> bool:\n"
+        "          return len(items) > 0\n"
+        "\n"
+        "      print(check([1]))\n"
+        "      ```\n"
+        "> 引用内代码块：\n"
+        "> ```bash\n"
+        "> cat < input.txt > output.txt\n"
+        ">\n"
+        "> echo done > /dev/null\n"
+        "> ```"
+    )
+    card = build_result_card(markdown)
+    details = card["body"]["elements"][0]["content"]  # type: ignore[index]
+
+    assert (
+        '    echo a > b\n\n    if [[ $x > 0 && $y < 10 ]]; then echo "ok -> done"; fi\n'
+        in details
+    )
+    assert (
+        "      def check(items: list[int]) -> bool:\n          return len(items) > 0\n"
+        in details
+    )
+    assert "> cat < input.txt > output.txt\n>\n> echo done > /dev/null\n" in details
+    assert "&#62;" not in details
+    assert "&#60;" not in details
+    assert "&gt;" not in details
+    assert "&lt;" not in details
+
+
+def test_result_card_labels_angle_wrapped_bare_feishu_url_not_code() -> None:
+    card = build_result_card(
+        "链接：<https://example.feishu.cn/wiki/abc123> 代码：`https://example.feishu.cn/wiki/raw`"
+    )
+    details = card["body"]["elements"][0]["content"]  # type: ignore[index]
+    assert details == (
+        "链接：&#60;[飞书文档](https://example.feishu.cn/wiki/abc123)&#62; "
+        "代码：`https://example.feishu.cn/wiki/raw`"
+    )
 
 
 def test_result_card_preserves_titled_document_link() -> None:
