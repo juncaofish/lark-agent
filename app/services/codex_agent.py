@@ -416,7 +416,7 @@ class CodexAgent:
                 status="failed",
                 message=(
                     "Buddy 返回了无法识别的结果。\n\n"
-                    "建议：点击“开始新会话”后重试。\n"
+                    "建议：发送 /new 开启新会话后重试。\n"
                     f"错误编号：{error_id}\n"
                     "本机日志：/root/lark-cli-gateway/logs/api.log"
                 ),
@@ -510,11 +510,11 @@ def _classify_app_server_error(error: str) -> tuple[str, str]:
     normalized = error.lower()
     context_errors = ("context_length", "context window", "too many tokens")
     if any(value in normalized for value in context_errors):
-        return "当前会话上下文过大。", "点击“开始新会话”后重试。"
+        return "当前会话上下文过大。", "发送 /new 开启新会话后重试。"
     if any(value in normalized for value in ("rate_limit", "rate limit", "usage limit")):
         return "Codex 当前受到调用频率或额度限制。", "稍后重试；持续出现时检查 Codex 额度。"
     if any(value in normalized for value in ("unauthorized", "authentication", "login")):
         return "Codex 登录状态失效或缺少权限。", "在本机重新登录 Codex 后重试。"
     if any(value in normalized for value in ("connection closed", "broken pipe", "not running")):
-        return "Codex 服务连接意外中断。", "点击“开始新会话”后重试。"
+        return "Codex 服务连接意外中断。", "发送 /new 开启新会话后重试。"
     return "Codex 服务返回异常。", "重试一次；若仍失败，请按错误编号查看日志。"

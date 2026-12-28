@@ -240,8 +240,8 @@ async def test_missing_scope_reply_card_has_authorization_link(tmp_path: Path) -
     assert feishu.replies == []
     card = feishu.card_replies[0][1]
     elements = card["body"]["elements"]  # type: ignore[index]
-    assert elements[-3]["element_id"] == "authorize_user"
-    assert elements[-2]["element_id"] == "complete_authorization"
+    assert elements[-2]["element_id"] == "authorize_user"
+    assert elements[-1]["element_id"] == "complete_authorization"
     assert runner.calls[-1] == (
         "auth",
         "login",
@@ -513,8 +513,8 @@ async def test_agent_permission_failure_adds_authorization_button(tmp_path: Path
     await service.handle_message(event("帮我创建一个待办"))
 
     elements = feishu.card_updates[-1][1]["body"]["elements"]  # type: ignore[index]
-    assert elements[-3]["element_id"] == "authorize_user"
-    assert elements[-2]["element_id"] == "complete_authorization"
+    assert elements[-2]["element_id"] == "authorize_user"
+    assert elements[-1]["element_id"] == "complete_authorization"
 
 
 async def test_authorized_stop_card_action_interrupts_matching_request(tmp_path: Path) -> None:
@@ -975,7 +975,7 @@ async def test_structured_calls_survive_final_card(tmp_path: Path, status: str) 
     call = record["elements"][0]
     assert ("成功" if status == "completed" else "已中断") in call["header"]["title"]["content"]
     assert "pwd" in call["elements"][0]["content"]
-    assert final["body"]["elements"][-1]["element_id"] == "new_session"
+    assert all(el.get("element_id") != "new_session" for el in final["body"]["elements"])
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -1305,10 +1305,7 @@ async def test_very_long_agent_reply_splits_into_continuation_cards(
         )
         all_contents.append(cont_card["body"]["elements"][0]["content"])  # type: ignore[index]
         cont_ids = [el.get("element_id") for el in cont_card["body"]["elements"]]  # type: ignore[index]
-        if idx == total_chunks:
-            assert "new_session" in cont_ids
-        else:
-            assert "new_session" not in cont_ids
+        assert "new_session" not in cont_ids
 
     joined = "\n".join(all_contents)
     assert "第 1 节：" in joined

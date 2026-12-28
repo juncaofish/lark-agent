@@ -241,7 +241,7 @@ async def test_app_server_failure_has_actionable_message_and_error_id(
     result = await agent.run("oc_1", "请求", request_id="om_1")
 
     assert "原因：Codex 服务连接意外中断。" in result.message
-    assert "建议：点击“开始新会话”后重试。" in result.message
+    assert "建议：发送 /new 开启新会话后重试。" in result.message
     assert "错误编号：" in result.message
     assert "本机日志：/root/lark-cli-gateway/logs/api.log" in result.message
 

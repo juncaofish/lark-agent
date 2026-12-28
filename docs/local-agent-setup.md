@@ -208,7 +208,7 @@ GATEWAY_AUTO_UPDATE_NOTIFY_USER=ou_your_open_id
 并在临时 worktree 通过依赖同步、lint 和测试后才部署。运行日志位于
 `logs/updater.log`。
 
-修改 `.env`、飞书 profile 或 Codex/AGY 登录态后，运行 `make restart`。完成或中断卡片上的“开始新会话”按钮（或发送 `新会话` / `重启会话` / `重新开始`）可清除当前飞书会话对应的双引擎会话与跨引擎桥接上下文，不影响其他会话。
+修改 `.env`、飞书 profile 或 Codex/AGY 登录态后，运行 `make restart`。发送 `/new`（或 `/reset`、`新会话`、`重启会话`、`重新开始`，以及机器人菜单 `new_session`）可清除当前飞书会话对应的双引擎会话与跨引擎桥接上下文，不影响其他会话。
 
 Gateway 还会启动 memory worker。它按上海时区每天汇总前一天的新会话，生成
 `memory/YYYY-MM-DD/index.md` 和按 topic 拆分的 Markdown 文件。私聊按用户（`ou_xxx`）维护个人 Memory，每个群聊按 `group:<chat_id>` 独立归档与检索本群自己的 Memory，互不共享。如需调整目录、轮询间隔或单日输入上限，可在 `.env` 中设置：
