@@ -123,38 +123,36 @@ def build_result_card(
     )
     if progress and progress.calls:
         _append_activity(card, progress, finished=True)
-    if include_actions:
-        if authorization_url:
+    if include_actions and authorization_url:
+        card["body"]["elements"].append(  # type: ignore[index]
+            {
+                "tag": "button",
+                "element_id": "authorize_user",
+                "text": {"tag": "plain_text", "content": "开通权限"},
+                "type": "primary_filled",
+                "width": "fill",
+                "behaviors": [{"type": "open_url", "default_url": authorization_url}],
+            }
+        )
+        if authorization_id:
             card["body"]["elements"].append(  # type: ignore[index]
                 {
                     "tag": "button",
-                    "element_id": "authorize_user",
-                    "text": {"tag": "plain_text", "content": "开通权限"},
-                    "type": "primary_filled",
+                    "element_id": "complete_authorization",
+                    "text": {"tag": "plain_text", "content": "我已完成授权"},
+                    "type": "default",
                     "width": "fill",
-                    "behaviors": [{"type": "open_url", "default_url": authorization_url}],
+                    "behaviors": [
+                        {
+                            "type": "callback",
+                            "value": {
+                                "action": "complete_authorization",
+                                "authorization_id": authorization_id,
+                            },
+                        }
+                    ],
                 }
             )
-            if authorization_id:
-                card["body"]["elements"].append(  # type: ignore[index]
-                    {
-                        "tag": "button",
-                        "element_id": "complete_authorization",
-                        "text": {"tag": "plain_text", "content": "我已完成授权"},
-                        "type": "default",
-                        "width": "fill",
-                        "behaviors": [
-                            {
-                                "type": "callback",
-                                "value": {
-                                    "action": "complete_authorization",
-                                    "authorization_id": authorization_id,
-                                },
-                            }
-                        ],
-                    }
-                )
-        _append_new_session_button(card)
     return card
 
 
@@ -167,6 +165,7 @@ def build_interrupted_card(
     total_chunks: int = 1,
     include_actions: bool = True,
 ) -> dict[str, object]:
+    del include_actions
     tag = f"已中断 · {chunk_index}/{total_chunks}" if total_chunks > 1 else "已中断"
     card = _card(
         title="Buddy 已停止",
@@ -180,8 +179,6 @@ def build_interrupted_card(
     )
     if progress and progress.calls:
         _append_activity(card, progress, finished=True)
-    if include_actions:
-        _append_new_session_button(card)
     return card
 
 
@@ -611,26 +608,6 @@ def _append_activity(
         "elements": panels,
     }
     card["body"]["elements"].append(section)  # type: ignore[index]
-
-
-def _append_new_session_button(card: dict[str, object]) -> None:
-    card["body"]["elements"].append(  # type: ignore[index]
-        {
-            "tag": "button",
-            "element_id": "new_session",
-            "text": {"tag": "plain_text", "content": "开始新会话"},
-            "type": "primary_filled",
-            "width": "fill",
-            "behaviors": [{"type": "callback", "value": {"action": "reset_codex_session"}}],
-            "confirm": {
-                "title": {"tag": "plain_text", "content": "开始新会话？"},
-                "text": {
-                    "tag": "plain_text",
-                    "content": "当前上下文将被清空，正在执行的任务也会停止。",
-                },
-            },
-        }
-    )
 
 
 def _card(

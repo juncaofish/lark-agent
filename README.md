@@ -50,7 +50,7 @@ token 仅限发起人使用，默认 10 分钟过期。
 - **模型切换（`/model` / `/models`）**：发送 `/model`（或 `/models`、`模型`、`切换模型`、`model`）可弹出交互式模型选择卡片（顶部提供常用快捷按钮，下方按 Codex / AGY Gemini / AGY Claude 分组折叠展示全部可用模型，并自动合并后端在线模型列表）；也可直接发送 `/model <模型名或模糊关键词>`（如 `/model 6.3`、`/model GPT 6.3 Astra`、`/model opus high`、`/model neon-high`、`/model helium`、`/model default`）。若关键词命中多个候选模型，卡片顶部会置顶列出候选按钮供一键点击切换。
 - **实时额度（`/usage`）**：发送 `/usage`（或 `/quota`、`额度`、`/usage codex`、`/usage agy`）零 Token 直连查询 Codex（`account/rateLimits/read`）与 AGY（`agy usage --json`）的 5 小时及周额度剩余百分比、进度条与重置倒计时，并支持卡片内一键“刷新额度”与“切换模型”。
 - **跨引擎上下文桥接**：同一会话在 Codex 与 AGY 之间切换时，Gateway 会通过 `chat_bridge_turns` 与 `chat_backend_cursors` 自动将切换前未同步的近期问答摘要（`<cross_backend_history>`）增量注入目标引擎，衔接对话背景。
-- **重置会话**：发送 `新会话`、`重启会话`、`重新开始`、`new session`，或点击卡片上的“开始新会话”按钮，会先中断进行中的任务，并同时清空当前 `chat_id` 的 Codex thread、AGY session 及跨引擎桥接记录。
+- **重置会话**：发送 `/new`、`/reset`、`新会话`、`重启会话`、`重新开始`、`new session`，或触发机器人菜单 `new_session`，会先中断进行中的任务，并同时清空当前 `chat_id` 的 Codex thread、AGY session 及跨引擎桥接记录。
 
 ### 状态卡片、Reaction 与在线增量授权
 
