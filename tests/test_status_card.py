@@ -78,26 +78,20 @@ def test_progress_card_stopping_state_hides_stop_button() -> None:
     assert "已收到停止请求" in elements[1]["content"]
 
 
-def test_interrupted_card_replaces_stop_with_new_session_button() -> None:
+def test_interrupted_card_removes_stop_and_has_no_new_session_button() -> None:
     card = build_interrupted_card()
 
     assert card["header"]["title"]["content"] == "Buddy 已停止"  # type: ignore[index]
     elements = card["body"]["elements"]  # type: ignore[index]
-    assert elements[0] == {"tag": "markdown", "content": "任务已中断。"}
-    assert elements[1]["element_id"] == "new_session"
-    assert elements[1]["behaviors"] == [
-        {"type": "callback", "value": {"action": "reset_codex_session"}}
-    ]
+    assert elements == [{"tag": "markdown", "content": "任务已中断。"}]
 
 
-def test_result_card_has_confirmed_new_session_button() -> None:
+def test_result_card_has_no_new_session_button() -> None:
     card = build_result_card("完成")
 
-    button = card["body"]["elements"][-1]  # type: ignore[index]
-    assert button["text"]["content"] == "开始新会话"
-    assert button["type"] == "primary_filled"
-    assert button["width"] == "fill"
-    assert button["confirm"]["title"]["content"] == "开始新会话？"
+    assert card["body"]["elements"] == [  # type: ignore[index]
+        {"tag": "markdown", "content": "完成"}
+    ]
 
 
 def test_result_card_has_authorization_button() -> None:
@@ -106,15 +100,15 @@ def test_result_card_has_authorization_button() -> None:
     )
 
     elements = card["body"]["elements"]  # type: ignore[index]
-    assert elements[-3]["element_id"] == "authorize_user"
-    assert elements[-2]["element_id"] == "complete_authorization"
-    assert elements[-2]["behaviors"] == [
+    assert elements[-2]["element_id"] == "authorize_user"
+    assert elements[-1]["element_id"] == "complete_authorization"
+    assert elements[-1]["behaviors"] == [
         {
             "type": "callback",
             "value": {"action": "complete_authorization", "authorization_id": "auth_123"},
         }
     ]
-    assert elements[-3]["behaviors"] == [
+    assert elements[-2]["behaviors"] == [
         {"type": "open_url", "default_url": "https://accounts.feishu.cn/authorize"}
     ]
 
@@ -136,7 +130,7 @@ def test_result_card_escapes_card_markup() -> None:
 
     assert card["header"]["template"] == "green"  # type: ignore[index]
     elements = card["body"]["elements"]  # type: ignore[index]
-    assert len(elements) == 2
+    assert len(elements) == 1
     details = elements[0]["content"]
     assert details == '完成 &#60;at id="all"&#62;&#60;/at&#62;'
 
@@ -288,10 +282,7 @@ def test_split_markdown_chunks_splits_over_limit_and_stays_under_30kb() -> None:
         tag_text = card["header"]["text_tag_list"][0]["text"]["content"]  # type: ignore[index]
         assert tag_text == f"已完成 · {idx}/{len(chunks)}"
         element_ids = [el.get("element_id") for el in card["body"]["elements"]]  # type: ignore[index]
-        if is_last:
-            assert "new_session" in element_ids
-        else:
-            assert "new_session" not in element_ids
+        assert "new_session" not in element_ids
 
     reconstructed = "\n".join(chunks)
     assert "第1段：" in reconstructed

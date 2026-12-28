@@ -327,7 +327,7 @@ class AgyAgent:
             status="failed",
             message=(
                 "Buddy 返回了无法识别的结果。\n\n"
-                "建议：点击“开始新会话”后重试。\n"
+                "建议：发送 /new 开启新会话后重试。\n"
                 f"错误编号：{error_id}\n"
                 "本机日志：logs/api.log"
             ),
@@ -457,12 +457,12 @@ def _sniff_image_mime(data: bytes) -> str:
 def _classify_agy_error(error: str) -> tuple[str, str]:
     normalized = error.lower()
     if any(v in normalized for v in ("context_length", "context window", "too many tokens")):
-        return "当前会话上下文过大。", "点击“开始新会话”后重试。"
+        return "当前会话上下文过大。", "发送 /new 开启新会话后重试。"
     if any(v in normalized for v in ("quota", "rate_limit", "rate limit", "resource_exhausted")):
         return "AGY 当前模型受到调用频率或额度限制。", "可发送 `模型` 切换到其他模型，或稍后重试。"
     if any(v in normalized for v in ("unauthorized", "authentication", "unauthenticated", "login")):
         return "AGY 登录状态失效或缺少权限。", "在本机执行 `agy login` 重新登录后重试。"
     disconnect_markers = ("not found", "connection closed", "broken pipe", "not running")
     if any(v in normalized for v in disconnect_markers):
-        return "AGY ACP 服务连接意外中断。", "点击“开始新会话”后重试。"
+        return "AGY ACP 服务连接意外中断。", "发送 /new 开启新会话后重试。"
     return "AGY 服务返回异常。", "重试一次；若仍失败，请按错误编号查看日志。"
