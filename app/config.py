@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     command_prefix: str = "lark"
     prefix_optional_in_p2p: bool = True
     prefix_optional_after_group_mention: bool = True
+    bot_open_id: str = ""
+    bot_app_id: str = ""
+    bot_name: str = ""
     working_reaction: str = "OnIt"
     secondary_working_reaction: str = "Coffee"
     remove_working_reaction_on_finish: bool = True

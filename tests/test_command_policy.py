@@ -1,6 +1,6 @@
 import pytest
 
-from app.services.command_policy import PolicyError, parse_input
+from app.services.command_policy import PolicyError, parse_input, strip_leading_mentions
 
 DOMAINS = frozenset({"calendar", "task", "drive"})
 
@@ -76,3 +76,14 @@ def test_parses_stop_commands(command: str) -> None:
 
     assert parsed is not None
     assert parsed.kind == "stop"
+
+
+def test_strip_leading_mentions_ignores_empty_name_and_strips_repeated_bot_mentions() -> None:
+    assert (
+        strip_leading_mentions(
+            "@ResearchBuddy @ResearchBuddy /status",
+            ({"name": ""}, {"name": "ResearchBuddy"}),
+        )
+        == "/status"
+    )
+    assert strip_leading_mentions("@王信智 你好", ({"name": ""},)) == "@王信智 你好"

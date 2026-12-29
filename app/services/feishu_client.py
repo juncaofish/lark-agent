@@ -1,13 +1,76 @@
+import asyncio
 import json
+import logging
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
+from app.models import CommandResult
 from app.services.command_runner import CommandRunner
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class BotIdentity:
+    open_id: str = ""
+    app_id: str = ""
+    name: str = ""
+
+    @property
+    def ids(self) -> frozenset[str]:
+        return frozenset(item for item in (self.open_id, self.app_id) if item)
 
 
 class FeishuClient:
     def __init__(self, runner: CommandRunner):
         self.runner = runner
+        self._bot_identity: BotIdentity | None = None
+        self._bot_identity_lock = asyncio.Lock()
+
+    async def get_bot_identity(self) -> BotIdentity:
+        if self._bot_identity is not None and self._bot_identity.open_id:
+            return self._bot_identity
+        async with self._bot_identity_lock:
+            if self._bot_identity is not None and self._bot_identity.open_id:
+                return self._bot_identity
+            info_result, whoami_result = await asyncio.gather(
+                self.runner.run(("api", "GET", "/open-apis/bot/v3/info", "--as", "bot")),
+                self.runner.run(("whoami", "--as", "bot")),
+            )
+            info_data = _optional_payload(info_result)
+            bot_info = (
+                info_data.get("bot")
+                if isinstance(info_data.get("bot"), dict)
+                else info_data
+            )
+            open_id = str(bot_info.get("open_id") or "").strip()
+            if not open_id:
+                await asyncio.sleep(0.3)
+                retry_info = await self.runner.run(
+                    ("api", "GET", "/open-apis/bot/v3/info", "--as", "bot")
+                )
+                retry_data = _optional_payload(retry_info)
+                bot_info = (
+                    retry_data.get("bot")
+                    if isinstance(retry_data.get("bot"), dict)
+                    else retry_data
+                )
+                open_id = str(bot_info.get("open_id") or "").strip()
+            app_name = str(bot_info.get("app_name") or "").strip()
+            whoami_data = _optional_payload(whoami_result)
+            app_id = str(
+                whoami_data.get("appId") or whoami_data.get("app_id") or ""
+            ).strip()
+            identity = BotIdentity(open_id=open_id, app_id=app_id, name=app_name)
+            if identity.open_id:
+                self._bot_identity = identity
+            else:
+                logger.warning(
+                    "failed to resolve bot open_id via lark-cli (app_id=%s)",
+                    identity.app_id,
+                )
+            return identity
 
     async def reply_text(self, message_id: str, text: str) -> str:
         key = sha256(f"{message_id}:{text}".encode()).hexdigest()[:32]
@@ -212,6 +275,19 @@ def _success_payload(exit_code: int, stdout: str, stderr: str) -> dict[str, obje
     if not isinstance(data, dict):
         raise RuntimeError("lark-cli returned invalid data")
     return data
+
+
+def _optional_payload(result: CommandResult) -> dict[str, object]:
+    if result.exit_code != 0 or not result.stdout:
+        return {}
+    try:
+        envelope = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(envelope, dict) or envelope.get("ok") is False:
+        return {}
+    data = envelope.get("data", envelope)
+    return data if isinstance(data, dict) else {}
 
 
 def _find_message_id(payload: dict[str, object]) -> str | None:

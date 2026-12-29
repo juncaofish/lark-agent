@@ -26,12 +26,16 @@ BLOCKED_FLAGS = {"--as", "--profile", "--yes"}
 
 def strip_leading_mentions(content: str, mentions: tuple[dict[str, object], ...]) -> str:
     text = content.strip()
-    for mention in mentions:
-        name = mention.get("name")
-        if isinstance(name, str):
-            marker = f"@{name}"
-            if text.startswith(marker):
-                text = text[len(marker) :].lstrip(" ,:，：")
+    changed = True
+    while changed:
+        changed = False
+        for mention in mentions:
+            name = mention.get("name")
+            if isinstance(name, str) and name:
+                marker = f"@{name}"
+                if text.startswith(marker):
+                    text = text[len(marker) :].lstrip(" ,:，：")
+                    changed = True
     return text
 
 

@@ -15,7 +15,7 @@ from app.services.attachments import parse_attachments
 from app.services.codex_agent import CodexAgent
 from app.services.command_policy import PolicyError, parse_input, validate_argv
 from app.services.command_runner import CommandRunner
-from app.services.feishu_client import FeishuClient
+from app.services.feishu_client import BotIdentity, FeishuClient
 from app.services.gateway_restarter import GatewayRestarter
 from app.services.memory import MemoryService
 from app.services.model_catalog import (
@@ -333,15 +333,26 @@ class GatewayService:
             "post",
         }:
             return
+        is_group = event.chat_type != "p2p"
+        if is_group and not event.mentions:
+            return
         if event.sender_id not in self.settings.allowed_senders:
             logger.warning("ignored unauthorized sender=%s", event.sender_id)
             return
+        bot_mentions: tuple[dict[str, object], ...] = ()
+        if is_group:
+            bot_mentions = await self._matching_bot_mentions(event)
+            if not bot_mentions:
+                return
         if event.chat_type == "p2p":
             await asyncio.to_thread(
                 self.repository.save_user_chat, event.sender_id, event.chat_id
             )
+        requires_prefix = self._requires_prefix(
+            event, has_bot_mention=bool(bot_mentions)
+        )
         if event.message_type != "text":
-            if self._requires_prefix(event):
+            if requires_prefix:
                 return
             parsed = None
         else:
@@ -350,8 +361,8 @@ class GatewayService:
                     event.content,
                     self.settings.command_prefix,
                     self.settings.allowed_domains,
-                    event.mentions,
-                    require_prefix=self._requires_prefix(event),
+                    bot_mentions if is_group else event.mentions,
+                    require_prefix=requires_prefix,
                 )
             except PolicyError as exc:
                 if self.repository.claim_message(event.message_id, event.sender_id):
@@ -506,12 +517,44 @@ class GatewayService:
         reply_id = await self.feishu.reply_text(message_id, text)
         await self._add_reaction(reply_id, "FACEPALM")
 
-    def _requires_prefix(self, event: MessageEvent) -> bool:
+    async def _resolve_bot_identity(self) -> BotIdentity:
+        configured_open_id = self.settings.bot_open_id.strip()
+        configured_app_id = self.settings.bot_app_id.strip()
+        configured_name = self.settings.bot_name.strip()
+        if configured_open_id:
+            return BotIdentity(
+                open_id=configured_open_id,
+                app_id=configured_app_id,
+                name=configured_name,
+            )
+        getter = getattr(self.feishu, "get_bot_identity", None)
+        resolved = await getter() if callable(getter) else BotIdentity()
+        return BotIdentity(
+            open_id=resolved.open_id,
+            app_id=configured_app_id or resolved.app_id,
+            name=configured_name or resolved.name,
+        )
+
+    async def _matching_bot_mentions(
+        self, event: MessageEvent
+    ) -> tuple[dict[str, object], ...]:
+        if not event.mentions:
+            return ()
+        identity = await self._resolve_bot_identity()
+        return tuple(
+            mention
+            for mention in event.mentions
+            if _is_bot_mention(mention, identity)
+        )
+
+    def _requires_prefix(
+        self, event: MessageEvent, *, has_bot_mention: bool = False
+    ) -> bool:
         if event.chat_type == "p2p" and self.settings.prefix_optional_in_p2p:
             return False
         return not (
-            event.chat_type == "group"
-            and event.mentions
+            event.chat_type != "p2p"
+            and has_bot_mention
             and self.settings.prefix_optional_after_group_mention
         )
 
@@ -1308,6 +1351,31 @@ def _format_bridge_context(turns: list[dict[str, str]]) -> str:
         "任务、文档等资源，必须先用工具重新查询确认最新资源 ID）：\n"
         f"<cross_backend_history>\n{joined}\n</cross_backend_history>"
     )
+
+
+def _extract_mention_id(mention: dict[str, object]) -> str:
+    raw_id = mention.get("id")
+    if isinstance(raw_id, str):
+        return raw_id.strip()
+    if isinstance(raw_id, dict):
+        for key in ("open_id", "app_id", "user_id", "union_id"):
+            val = raw_id.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _is_bot_mention(mention: dict[str, object], identity: BotIdentity) -> bool:
+    key = mention.get("key")
+    if isinstance(key, str) and key.strip() == "@_all":
+        return False
+    mention_id = _extract_mention_id(mention)
+    if mention_id in {"all", "@_all"}:
+        return False
+    if mention_id:
+        return mention_id in identity.ids
+    name = mention.get("name")
+    return bool(identity.name and isinstance(name, str) and name.strip() == identity.name)
 
 
 def _parse_json(raw: str) -> dict[str, object]:
