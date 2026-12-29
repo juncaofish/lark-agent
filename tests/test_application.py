@@ -10,6 +10,7 @@ from app.config import Settings
 from app.database import Repository
 from app.models import AgentResult, CardActionEvent, CommandResult, MenuEvent, MessageEvent
 from app.services.application import GatewayService
+from app.services.feishu_client import BotIdentity
 from app.services.progress import ToolActivity
 from app.services.status_card import (
     build_interrupted_card,
@@ -37,6 +38,7 @@ class FakeFeishu:
         self,
         fail_edit: bool = False,
         edit_failures: int = 0,
+        bot_identity: BotIdentity | None = None,
     ):
         self.replies: list[tuple[str, str]] = []
         self.reactions_added: list[tuple[str, str]] = []
@@ -49,6 +51,12 @@ class FakeFeishu:
         self.edit_failures = edit_failures
         self.card_update_attempted = asyncio.Event()
         self.downloads: list[Path] = []
+        self.bot_identity = bot_identity or BotIdentity(
+            open_id="ou_bot", app_id="cli_bot", name="Buddy"
+        )
+
+    async def get_bot_identity(self) -> BotIdentity:
+        return self.bot_identity
 
     async def reply_text(self, message_id: str, text: str) -> str:
         self.replies.append((message_id, text))
@@ -1048,6 +1056,153 @@ async def test_group_mention_passes_chat_context_to_agent(tmp_path: Path) -> Non
 
     assert codex.calls == ["总结一下刚才群里讨论的结论"]
     assert codex.chat_contexts == [("oc_group_1", "group", "om_grp_1")]
+
+
+async def test_group_messages_not_mentioning_bot_are_strictly_ignored(
+    tmp_path: Path,
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    runner = FakeRunner(CommandResult(("whoami",), 0, '{"ok":true}', "", 1))
+    feishu = FakeFeishu(
+        bot_identity=BotIdentity(
+            open_id="ou_bot_real", app_id="cli_bot_real", name="ResearchBuddy"
+        )
+    )
+    codex = FakeCodex(AgentResult("completed", "不应触发"))
+    service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
+
+    ignored_events = [
+        # 1. Allowed sender @mentions another colleague in the group
+        MessageEvent(
+            message_id="om_g_other_user",
+            sender_id="ou_allowed",
+            chat_id="oc_group_1",
+            chat_type="group",
+            message_type="text",
+            content="@王信智 好的，CrossCodeEval可以扩充进来",
+            mentions=(
+                {"id": "ou_colleague_1", "key": "@_user_1", "name": "王信智"},
+            ),
+        ),
+        # 2. Allowed sender @mentions a human whose display name matches the bot's name
+        MessageEvent(
+            message_id="om_g_same_name_human",
+            sender_id="ou_allowed",
+            chat_id="oc_group_1",
+            chat_type="group",
+            message_type="text",
+            content="@ResearchBuddy 你好",
+            mentions=(
+                {"id": "ou_human_impostor", "key": "@_user_1", "name": "ResearchBuddy"},
+            ),
+        ),
+        # 3. Another user @mentions the allowed sender ("其它人@我")
+        MessageEvent(
+            message_id="om_g_mention_me",
+            sender_id="ou_colleague_1",
+            chat_id="oc_group_1",
+            chat_type="group",
+            message_type="text",
+            content="@曹军 看下这个评测集",
+            mentions=(
+                {"id": "ou_allowed", "key": "@_user_1", "name": "曹军"},
+            ),
+        ),
+        # 4. Allowed sender @mentions @所有人
+        MessageEvent(
+            message_id="om_g_mention_all",
+            sender_id="ou_allowed",
+            chat_id="oc_group_1",
+            chat_type="group",
+            message_type="text",
+            content="@所有人 下午三点同步",
+            mentions=({"key": "@_all", "name": "所有人"},),
+        ),
+        # 5. Allowed sender sends prefixed or builtin commands in group without @bot
+        MessageEvent(
+            message_id="om_g_cli_no_at",
+            sender_id="ou_allowed",
+            chat_id="oc_group_1",
+            chat_type="group",
+            message_type="text",
+            content="lark whoami",
+        ),
+        MessageEvent(
+            message_id="om_g_stop_no_at",
+            sender_id="ou_allowed",
+            chat_id="oc_group_1",
+            chat_type="group",
+            message_type="text",
+            content="停止",
+        ),
+        MessageEvent(
+            message_id="om_g_slash_no_at",
+            sender_id="ou_allowed",
+            chat_id="oc_group_1",
+            chat_type="group",
+            message_type="text",
+            content="/model",
+        ),
+        # 6. Allowed sender sends rich post with image while @mentioning a colleague
+        MessageEvent(
+            message_id="om_g_post_other",
+            sender_id="ou_allowed",
+            chat_id="oc_group_1",
+            chat_type="group",
+            message_type="post",
+            content="@王信智 看这张图\n![Image](img_v3_other)",
+            mentions=(
+                {"id": "ou_colleague_1", "key": "@_user_1", "name": "王信智"},
+            ),
+        ),
+    ]
+
+    for item in ignored_events:
+        await service.handle_message(item)
+
+    assert codex.calls == []
+    assert runner.calls == []
+    assert feishu.replies == []
+    assert feishu.card_replies == []
+    assert feishu.reactions_added == []
+    assert feishu.image_downloads == []
+
+
+@pytest.mark.parametrize("bot_id", ["ou_bot_real", "cli_bot_real"])
+async def test_group_message_mentioning_bot_alongside_colleague_is_handled(
+    tmp_path: Path, bot_id: str
+) -> None:
+    config = settings(tmp_path)
+    repository = Repository(config.database_path)
+    repository.initialize()
+    runner = FakeRunner(CommandResult((), 0, "", "", 1))
+    feishu = FakeFeishu(
+        bot_identity=BotIdentity(
+            open_id="ou_bot_real", app_id="cli_bot_real", name="ResearchBuddy"
+        )
+    )
+    codex = FakeCodex(AgentResult("completed", "已查明"))
+    service = GatewayService(config, repository, runner, feishu, codex)  # type: ignore[arg-type]
+
+    await service.handle_message(
+        MessageEvent(
+            message_id=f"om_g_both_{bot_id}",
+            sender_id="ou_allowed",
+            chat_id="oc_group_1",
+            chat_type="group",
+            message_type="text",
+            content="@ResearchBuddy @王信智 帮我们核对一下去污染集合",
+            mentions=(
+                {"id": bot_id, "key": "@_user_1", "name": "ResearchBuddy"},
+                {"id": "ou_colleague_1", "key": "@_user_2", "name": "王信智"},
+            ),
+        )
+    )
+
+    assert codex.calls == ["@王信智 帮我们核对一下去污染集合"]
+    assert len(feishu.card_replies) == 1
 
 
 async def test_bot_console_permission_failure_skips_user_oauth_button(
